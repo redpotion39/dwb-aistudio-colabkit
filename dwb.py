@@ -31,13 +31,27 @@ def encoded(data):
 
 
 def save(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temp = Path(stream.name)
     try:
         temp.write_bytes(data)
-        temp.replace(path)
+        for attempt in range(4):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                import time
+                time.sleep(0.02 * (2 ** attempt))
     finally:
         temp.unlink(missing_ok=True)
+
+
+def save_json(path, data):
+    save(path, encoded(data))
 
 
 @contextmanager

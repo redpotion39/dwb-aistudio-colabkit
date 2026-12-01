@@ -40,7 +40,7 @@ def load_tunnel_config() -> dict[str, Any]:
     base = _default_config()
     if path.is_file():
         try:
-            saved = json.loads(path.read_text(encoding="utf-8"))
+            saved = dwb.read_json(path)
             if isinstance(saved, dict):
                 if saved.get("mode") in ("drive", "tunnel"):
                     base["mode"] = saved["mode"]
@@ -75,13 +75,12 @@ def save_tunnel_config(patch: dict[str, Any]) -> dict[str, Any]:
     if cfg["mode"] == "tunnel" and not cfg["server_url"]:
         raise ValueError("กรุณาใส่ Tunnel URL จาก Colab ก่อนเปิดใช้โหมด Tunnel")
     path = _config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    dwb.save(path, dwb.encoded(cfg))
+    dwb.save_json(path, cfg)
     invalidate_health_cache()
     if not os.environ.get("DWBKIT_TUNNEL_CONFIG") and not os.environ.get("BSTUDIO_COLAB_HUB_CONFIG") and cfg["mode"] == "tunnel" and cfg["server_url"]:
         bs_hub = Path(os.environ.get("BSTUDIO_ROOT") or r"D:\Vproject\bstudio") / ".cache" / "colab_hub.json"
         if bs_hub.parent.is_dir():
-            dwb.save(bs_hub, dwb.encoded({"server_url": cfg["server_url"], "api_token": cfg["api_token"]}))
+            dwb.save_json(bs_hub, {"server_url": cfg["server_url"], "api_token": cfg["api_token"]})
     return cfg
 
 

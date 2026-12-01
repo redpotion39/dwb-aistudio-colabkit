@@ -238,6 +238,21 @@ class H3TunnelIntegrationTests(unittest.TestCase):
                 ast.parse(ns["H3_ROUTES"], filename="h3_tunnel_routes.py")
                 ast.parse(ns["SERVER_CODE"], filename="bdub_colab_server.py")
 
+        # 5. Validate standardized JSON I/O (BOM read tolerance + Thai + trailing LF) & /api/system-health.
+        import dwb
+        jp = self.root / "std_h3.json"
+        dwb.save_json(jp, {"title": "กระดานทดสอบ"})
+        rb = jp.read_bytes()
+        self.assertFalse(rb.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(rb.endswith(b"\n"))
+        self.assertIn("กระดานทดสอบ", rb.decode("utf-8"))
+        bp = self.root / "bom_h3.json"
+        bp.write_bytes(b"\xef\xbb\xbf" + rb)
+        self.assertEqual(dwb.read_json(bp)["title"], "กระดานทดสอบ")
+        code_hl, hl_raw = _http(self.h3_url("/api/system-health"))
+        self.assertEqual(code_hl, 200)
+        self.assertIn("items", json.loads(hl_raw.decode("utf-8")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,7 @@
 # การทำงานร่วมกับผู้ใช้บนเว็บกระดาน
 
+> **Workspace Rules:** อ่านและปฏิบัติตาม `../AGENTS.md` (`D:\Vproject\AGENTS.md`) ควบคู่กันด้วย: `h3Colab` (`:4197`) ดูแล Storyboard, H3 GPU Queue และเป็น Single Source ของ Unified Notebook (`unified_notebook.py`); ใช้ `dwb.save_json`/`dwb.read_json` สำหรับ JSON I/O; ห้ามสร้างระบบ TTS หรือ Audio Mixing ซ้ำ (ส่งต่อไป `bdub` `:4198` และ `bstudio` `:8787/hub`)
+
 ก่อนสร้างหรือแก้ prompt วิดีโอ ให้อ่าน [วิธีเขียน MiniMax H3](H3_PROMPT_TH.md) แล้วเปิดดู First Frame จริงของช็อต หลังบันทึกให้รัน `python dwb.py check-h3 <project>` และอ่าน raw จากกระดานเพื่อตรวจผู้พูดกับภาพ
 
 ใช้ CLI ในโฟลเดอร์นี้กับ Python 3.10+ และ Pillow สำหรับนำรูปเข้า ทุกคำสั่งทำงานในเครื่องและคืนสถานะ JSON ทาง stdout เมื่อสำเร็จ ถ้าผิดพลาดจะคืน exit code ที่ไม่ใช่ศูนย์ ใช้ `python dwb.py --help` และ `python dwb.py shot --help` ดูตัวเลือก

@@ -2,7 +2,8 @@
 <html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>คลังโปรเจกต์ · DWB Colab Kit</title><link rel="icon" type="image/svg+xml" href="/dwb-icon.svg"><meta name="theme-color" content="#0A1428"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/dashboard.css"><script defer src="/graph.js"></script><script defer src="/dashboard.js"></script><script defer src="/app.js"></script></head>
 <body class="at-home"><section id="dashboard" aria-labelledby="catalogTitle">
-<div class="mast"><a class="wordmark" href="#" aria-label="DWB Colab Kit หน้าหลัก"><img class="studio-logo" src="/dwb-ai-studio.svg" alt="DWB AI Studio" width="200" height="50"><span>Colab Kit</span></a><span class="local-status"><i></i>พื้นที่ทำงานในเครื่อง</span></div>
+<div class="mast"><a class="wordmark" href="#" aria-label="DWB Colab Kit หน้าหลัก"><img class="studio-logo" src="/dwb-ai-studio.svg" alt="DWB AI Studio" width="200" height="50"><span>Colab Kit</span></a><div class="mast-links"><a class="sys-btn" href="http://127.0.0.1:8787/hub" target="_blank">BStudio Colab Hub (:8787)</a><a class="sys-btn primary" download="bdub_h3_unified_colab.ipynb" href="/live/unified-notebook.ipynb">⬇ โหลด Notebook รวม (.ipynb)</a><span class="local-status"><i></i>พื้นที่ทำงานในเครื่อง</span></div></div>
+<div class="sys-bar" id="h3HomeSysBar" aria-label="สถานะการทำงานทุกระบบ"><div class="sys-dots"><span class="sys-pill"><i class="dot"></i>กำลังตรวจระบบ…</span></div><button type="button" data-h3-health>เช็กทุกระบบ</button></div>
 <div class="shelf"><div class="shelf-title"><h1 id="catalogTitle">คลังโปรเจกต์</h1><button id="createProject" class="new-project"><b aria-hidden="true">＋</b> สร้างโปรเจกต์</button></div>
 <div class="catalog-tools"><nav aria-label="สถานะโปรเจกต์"><a id="activeTab" href="#">กำลังใช้งาน <span></span></a><a id="archiveTab" href="#archive">เก็บถาวร <span></span></a></nav>
 <div class="catalog-filters"><label class="search-project"><i aria-hidden="true"></i><input type="search" id="searchProject" aria-label="ค้นหาชื่อโปรเจกต์" placeholder="ค้นหาโปรเจกต์"></label>
@@ -28,6 +29,7 @@
 </div>
 <button type="button" id="review" aria-label="ตรวจแผน" title="ตรวจแผน" class="primary"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M8 4h8v3H8zM7 5H5v16h14V5h-2m-9 9 3 3 5-6"/></svg><span>ตรวจแผน</span></button>
 </div></header>
+<div class="sys-bar" id="h3BoardSysBar" aria-label="สถานะการทำงานทุกระบบ"><div class="sys-dots"><span class="sys-pill"><i class="dot"></i>กำลังตรวจระบบ…</span></div><button type="button" data-h3-health>เช็กทุกระบบ</button></div>
 <div id="message" role="status" hidden></div><div id="past" hidden><span></span><button id="back">กลับปัจจุบัน</button><button id="restore">นำฉบับนี้กลับมา</button></div>
 <section id="boardTake" class="take-signal" aria-label="สถานะเทคของกระดาน" hidden></section>
 <section id="boardQueue" aria-labelledby="queueHeading" hidden><div class="queue-heading"><strong id="queueHeading">คิวเรนเดอร์</strong><span id="queueCount"></span></div><ol id="queueTrack" aria-label="ลำดับคิวเรนเดอร์"></ol></section>
@@ -65,6 +67,17 @@
 <div class="drive-field"><input id="driveRelative" required><button type="button" data-pick="project">เลือกโฟลเดอร์งาน…</button></div>
 <dl class="drive-preview"><dt>คิวบนเครื่อง</dt><dd id="driveLocalPreview"></dd><dt>คิวใน Notebook</dt><dd id="driveRemotePreview"></dd></dl>
 <p id="driveNote"></p><p id="driveError" role="alert"></p><button class="primary" type="submit">บันทึกการตั้งค่า Drive</button>
+</form></dialog>
+<dialog id="tunnelDialog" aria-labelledby="tunnelTitle"><form id="tunnelForm">
+<div class="dialoghead"><h2 id="tunnelTitle">เชื่อม Colab ผ่าน Tunnel + API_TOKEN</h2><button type="button" id="closeTunnel" aria-label="ปิด">×</button></div>
+<p id="tunnelNote">ใช้ URL และ API_TOKEN เดียวกันได้ทั้ง H3 (4197) และ bdub (4198) บน Notebook รวม</p>
+<label for="tunnelServerUrl">1. Tunnel / Server URL (https://....trycloudflare.com)</label>
+<div class="drive-field"><input id="tunnelServerUrl" placeholder="https://xxxx.trycloudflare.com"></div>
+<label for="tunnelApiToken">2. API_TOKEN (X-BDUB-Token)</label>
+<div class="drive-field"><input id="tunnelApiToken" placeholder="โทเค็นจาก Colab Notebook"></div>
+<p id="tunnelError" role="alert"></p>
+<div class="tunnel-nb-box"><strong>ดาวน์โหลด Python Colab Notebook (.ipynb) ไปรันบน Google Colab</strong><div class="tunnel-actions"><a class="sys-btn primary" download="bdub_h3_unified_colab.ipynb" href="/live/unified-notebook.ipynb">⬇ โหลด Notebook รวม (H3 + bdub + Whisper)</a></div></div>
+<div class="tunnel-actions"><button class="primary" type="submit">เชื่อมผ่าน API_TOKEN</button><button type="button" id="useDriveModeBtn">สลับไปใช้ Google Drive Sync</button></div>
 </form></dialog>
 <dialog id="folderDialog" aria-labelledby="folderTitle"><div class="folder-content">
 <div class="dialoghead"><h2 id="folderTitle">เลือกโฟลเดอร์</h2><button type="button" id="cancelFolder" aria-label="ยกเลิก">×</button></div>

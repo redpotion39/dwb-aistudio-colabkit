@@ -202,24 +202,31 @@ function livePanel(state) {
   const pulse = state.pulse, session = state.session;
   const ready = ['rendering','ready'].includes(pulse?.phase);
   const shot = event.plan.shots.find(s=>s.id===liveShot);
-  const signature = JSON.stringify([state.jobs,state.selected,session,state.drive,state.settings,state.configured,state.sessionRoute,pulse?.phase,pulse?.detail,pulse?.gpu,pulse?.upscale,liveShot,live,past]);
+  const mode = state.mode || 'drive';
+  const signature = JSON.stringify([state.jobs,state.selected,session,mode,state.tunnel,state.drive,state.settings,state.configured,state.sessionRoute,pulse?.phase,pulse?.detail,pulse?.gpu,pulse?.upscale,pulse?.h3_supported,liveShot,live,past]);
   if(signature===liveSignature)return;
   liveSignature=signature;
   const preview=pulse?.gpu==='t4';
   const dual=ready && !preview && pulse.upscale===true;
-  const status = ready?(pulse.job?pulse.detail:'เชื่อมต่อ Notebook บน '+gpuLabel(pulse)+' แล้ว'):pulse?.detail || (session ? (session.worker?'ขาดการติดต่อ · รอ Notebook เดิมซิงก์ผล':'รอเปิด Notebook') : 'ยังไม่ได้เชื่อมต่อ');
-  const changed=session && (state.sessionRoute.local!==state.settings.local || state.sessionRoute.relative!==state.settings.relative);
+  const status = ready?(pulse.job?pulse.detail:'เชื่อมต่อ Notebook บน '+gpuLabel(pulse)+' แล้ว'):pulse?.detail || (mode==='tunnel'?(state.tunnel?.error||'กรุณาใส่ Tunnel URL และ API_TOKEN'):(session ? (session.worker?'ขาดการติดต่อ · รอ Notebook เดิมซิงก์ผล':'รอเปิด Notebook') : 'ยังไม่ได้เชื่อมต่อ'));
+  const changed=mode==='drive' && session && (state.sessionRoute.local!==state.settings.local || state.sessionRoute.relative!==state.settings.relative);
   const settingLabel=state.configured?'ตั้งค่า Drive':'เลือกโฟลเดอร์ Drive';
   const needsSetup=!session || (!ready&&!session.worker&&!pulse);
   const openBefore=new Map(Array.from($('liveBody').querySelectorAll('details[data-disclosure]'),d=>[d.dataset.disclosure,d.open]));
+  const summaryMeta = mode==='tunnel'
+    ? ('Tunnel (API_TOKEN): '+(state.tunnel?.server_url||'ยังไม่ตั้งค่า'))
+    : (state.configured?'My Drive / '+state.settings.relative:'เลือก My Drive เพื่อเชื่อม Colab');
   const notebook='<details class="live-session" data-disclosure="notebook"'+((openBefore.get('notebook')??needsSetup)?' open':'')+'>'+
-    '<summary>'+takeIcon('notebook')+' Notebook &amp; Drive</summary><div class="session-content">'+
-    '<div class="drive-summary"><small>'+ (state.configured?'My Drive / '+esc(state.settings.relative):'เลือก My Drive เพื่อเชื่อม Colab')+'</small><button data-op="settings">'+settingLabel+'</button></div>'+
+    '<summary>'+takeIcon('notebook')+(mode==='tunnel'?' Notebook &amp; API_TOKEN':' Notebook &amp; Drive')+'</summary><div class="session-content">'+
+    '<div class="drive-summary"><small>'+esc(summaryMeta)+'</small><div class="tunnel-actions" style="margin-top:0"><button data-op="tunnel">'+(mode==='tunnel'?'ตั้งค่า API_TOKEN':'เชื่อม API_TOKEN')+'</button><button data-op="settings">'+settingLabel+'</button></div></div>'+
     (changed?'<p>เซสชันเดิม · My Drive / '+esc(state.sessionRoute.relative)+'</p>':'')+
-    (session?'<p>'+esc(status)+'</p><p>อัปโหลด Notebook ใน Colab → เลือก L4 หรือ T4 → Run all</p><a download href="'+url()+'/live/notebook.ipynb">ดาวน์โหลด Notebook</a>'+
+    '<p>'+esc(status)+'</p>'+
+    '<p><a download href="'+url()+'/live/unified-notebook.ipynb">ดาวน์โหลด Notebook รวม (H3 + bdub Tunnel)</a>'+
+    (mode==='drive' && session?'<a download href="'+url()+'/live/notebook.ipynb">ดาวน์โหลด Notebook (Drive)</a>':'')+'</p>'+
+    (session?(
       (ready&&!dual?'<p>'+(preview?'T4 · พรีวิวทดลอง 4–5 วินาที · ใช้ L4 สำหรับ RelayVSR 2×':'เริ่มเซสชันใหม่เพื่อใช้ 2×')+'</p>':'')+
-      (state.drive && (!ready||changed||(!dual&&!sessionQueue(state).length))?'<button data-op="replace">เริ่มเซสชันใหม่</button>':''):
-      state.drive?'<button data-op="connect">เตรียม Notebook</button>':state.configured?'<p>เปิด Drive for desktop หรือตรวจโฟลเดอร์อีกครั้ง</p>':'')+'</div></details>';
+      ((mode==='tunnel' || state.drive) && (!ready||changed||(!dual&&!sessionQueue(state).length))?'<button data-op="replace">เริ่มเซสชันใหม่</button>':'')):
+      ((mode==='tunnel' || state.drive)?'<button data-op="connect">เตรียมเซสชัน</button>':state.configured?'<p>เปิด Drive for desktop หรือตรวจโฟลเดอร์อีกครั้ง</p>':''))+'</div></details>';
   let html=needsSetup?notebook:'';
   if(shot){
     const takes=state.jobs.filter(j=>!j.source && j.shot===shot.id && j.session===session?.id);
@@ -333,6 +340,7 @@ $('liveBody').addEventListener('click',async e=>{
   const b=e.target.closest('[data-op]');if(!b||liveBusy||id!==liveBoard)return;
   const op=b.dataset.op, job=b.dataset.job;
   if(op==='settings'){openDriveSettings();return;}
+  if(op==='tunnel'){openTunnelSettings();return;}
   if(op==='compare'){compareTake(liveState.jobs.find(j=>j.id===job));return;}
   if(op==='play'){
     playTake(job);return;
@@ -472,8 +480,55 @@ driveForm.onsubmit=async e=>{
   button.disabled=true;
   try{
     await api(url()+'/live',{op:'configure',local:$('driveLocal').value.trim(),relative:$('driveRelative').value.trim()});
+    await api(url()+'/live',{op:'configure_tunnel',mode:'drive'});
     driveDialog.close();await refreshLive();
   }catch(err){$('driveError').textContent=err.message;}
   finally{button.disabled=false;}
 };
+const tunnelDialog=$('tunnelDialog'), tunnelForm=$('tunnelForm');
+function openTunnelSettings(){
+  settingsBoard=id;
+  const t=liveState?.tunnel||{};
+  $('tunnelServerUrl').value=t.server_url||'';
+  $('tunnelApiToken').value=t.api_token||'';
+  $('tunnelError').textContent='';
+  tunnelDialog.showModal();
+}
+$('closeTunnel').onclick=()=>tunnelDialog.close();
+window.addEventListener('hashchange',()=>{if(tunnelDialog.open)tunnelDialog.close();});
+tunnelForm.onsubmit=async e=>{
+  e.preventDefault();
+  const button=tunnelForm.querySelector('[type=submit]');
+  button.disabled=true;$('tunnelError').textContent='';
+  try{
+    await api(url()+'/live',{op:'configure_tunnel',mode:'tunnel',
+      server_url:$('tunnelServerUrl').value.trim(),api_token:$('tunnelApiToken').value.trim()});
+    tunnelDialog.close();await refreshLive();
+  }catch(err){$('tunnelError').textContent=err.message;}
+  finally{button.disabled=false;}
+};
+$('useDriveModeBtn').onclick=async ()=>{
+  $('tunnelError').textContent='';
+  try{
+    await api(url()+'/live',{op:'configure_tunnel',mode:'drive'});
+    tunnelDialog.close();await refreshLive();
+  }catch(err){$('tunnelError').textContent=err.message;}
+};
+
+const h3Esc=(s)=>String(s??'').replace(/[&<>"]/g,(c)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function refreshH3SystemHealth(){
+  try{
+    const res=await fetch('/api/system-health').then((r)=>r.json());
+    const html=(res.items||[]).map((x)=>{
+      const isLocal=x.url&&x.url.startsWith('http://127.0.0.1');
+      const tag=isLocal?'a':'span';
+      const href=isLocal?` href="${h3Esc(x.url)}" target="_blank"`:'';
+      return `<${tag}${href} class="sys-pill" data-state="${h3Esc(x.state)}" title="${h3Esc(x.detail)}"><i class="dot"></i><strong>${h3Esc(x.label)}</strong><small>${h3Esc(x.detail)}</small></${tag}>`;
+    }).join('');
+    document.querySelectorAll('.sys-bar .sys-dots').forEach((el)=>{el.innerHTML=html;});
+  }catch{}
+}
+document.querySelectorAll('[data-h3-health]').forEach((b)=>{b.onclick=refreshH3SystemHealth;});
+refreshH3SystemHealth();
+setInterval(refreshH3SystemHealth,12000);
 

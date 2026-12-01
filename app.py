@@ -20,9 +20,11 @@ import dwb
 import history
 import graph
 import live_queue
+import live_tunnel
 import drive_picker
 import review_cut
 import ffmpeg_setup
+import unified_notebook
 
 HERE = Path(__file__).resolve().parent
 SLUG = re.compile(r"[\w][\w. -]{0,99}")
@@ -203,6 +205,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/tools/ffmpeg":
             result = ffmpeg_setup.status(start=post)
+        elif path == "/api/system-health" and not post:
+            result = live_tunnel.get_system_health_matrix()
+        elif path == "/live/unified-notebook.ipynb" and not post:
+            nb = unified_notebook.build_unified_notebook(HERE)
+            self.send_data(200, dwb.encoded(nb), "application/x-ipynb+json",
+                           download_name="bdub_h3_unified_colab.ipynb")
+            return
         elif path == "/api/boards":
             if post:
                 dwb.required_text(body["title"],"ชื่อโปรเจกต์")
@@ -274,6 +283,11 @@ class Handler(BaseHTTPRequestHandler):
                                                    "relative" in session)
                     self.send_data(200,dwb.encoded(notebook),"application/x-ipynb+json",
                                    download_name=notebook["metadata"]["colab"]["name"])
+                    return
+                elif not post and tail == ["live", "unified-notebook.ipynb"]:
+                    nb = unified_notebook.build_unified_notebook(HERE)
+                    self.send_data(200, dwb.encoded(nb), "application/x-ipynb+json",
+                                   download_name="bdub_h3_unified_colab.ipynb")
                     return
                 elif not post and len(tail)==3 and tail[:2]==["live","snapshot"]:
                     job = next((j for j in live_queue.load(root)["jobs"] if j["id"]==tail[2]), None)
@@ -366,6 +380,10 @@ def poll_live(server):
                         live_queue.reconcile(root,live_queue.ProjectDrive(root,server.drive_config))
                 except (OSError, ValueError, KeyError, TypeError):
                     continue  # Drive may be between writes; retry the same job on the next poll.
+                try:
+                    live_tunnel.reconcile_tunnel_root(root, live_queue, MUTATIONS)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                    continue
 
 
 if __name__ == "__main__":

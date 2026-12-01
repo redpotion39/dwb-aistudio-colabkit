@@ -13,6 +13,7 @@ from uuid import uuid4
 import dwb
 import graph
 import history
+import live_tunnel
 import relay
 from live_recipe import RECIPE, T4_RECIPE, checksum, make_graph, media_paths
 
@@ -141,13 +142,23 @@ def worker_status(drive, session):
 
 def public(state, drive):
     session = state["session"]
-    pulse = worker_status(drive, session)
+    cfg = live_tunnel.load_tunnel_config()
+    if cfg["mode"] == "tunnel":
+        tpulse, terr = live_tunnel.tunnel_pulse(cfg, session["id"] if session else "")
+        pulse = tpulse
+    else:
+        tpulse, terr = None, ""
+        pulse = worker_status(drive, session)
     settings = drive.settings()
     configured = "project" in drive.data
+    tunnel_info = {
+        "mode": cfg["mode"], "server_url": cfg["server_url"], "api_token": cfg["api_token"],
+        "connected": bool(tpulse and tpulse.get("phase") in ("ready", "rendering")), "error": terr,
+    }
     return dict(session=session, drive=configured and Path(settings["local"]).is_dir(), pulse=pulse,
                 settings=settings, configured=configured, sessionRoute=drive.route(session["id"],session.get("relative")) if session else None,
                 jobs=[{k:v for k,v in j.items() if k not in ("raw","seed")} for j in state["jobs"]],
-                selected=state["selected"])
+                selected=state["selected"], mode=cfg["mode"], tunnel=tunnel_info)
 
 
 def binary_copy(source, target, digest):
@@ -175,6 +186,12 @@ def action(root, drive, body):
     if op == "configure":
         drive.save_settings(body)
         return public(state,drive)
+    if op == "configure_tunnel":
+        cfg = live_tunnel.save_tunnel_config(body)
+        if cfg["mode"] == "tunnel" and not session:
+            state["session"] = {"id": uuid4().hex, "worker": "tunnel"}
+            save(root, state)
+        return public(state, drive)
     if op == "connect":
         if session and body.get("replace"):
             if body.get("session") != session["id"]:
@@ -184,9 +201,13 @@ def action(root, drive, body):
                     job.update(status="cancelled",ended_at=time.time())
             session = None
         if not session:
-            session = state["session"] = {"id":uuid4().hex, "worker":None}
-            drive.create(session["id"])
-            session["relative"] = drive.settings()["relative"]
+            cfg = live_tunnel.load_tunnel_config()
+            if cfg["mode"] == "tunnel":
+                session = state["session"] = {"id": uuid4().hex, "worker": "tunnel"}
+            else:
+                session = state["session"] = {"id":uuid4().hex, "worker":None}
+                drive.create(session["id"])
+                session["relative"] = drive.settings()["relative"]
     elif op in ("enqueue","upscale"):
         key = body["request"]
         if not TOKEN.fullmatch(key):
@@ -195,9 +216,15 @@ def action(root, drive, body):
             return public(state, drive)
         if not session or body.get("session") != session["id"]:
             raise FileExistsError("เปิด Live session ปัจจุบันก่อน")
-        pulse = worker_status(drive, session)
-        if not pulse or pulse.get("phase") not in ("ready", "rendering"):
-            raise ValueError("รอให้ Notebook พร้อมรับเทค")
+        cfg = live_tunnel.load_tunnel_config()
+        if cfg["mode"] == "tunnel":
+            pulse, terr = live_tunnel.tunnel_pulse(cfg, session["id"], fresh=True)
+            if not pulse or pulse.get("phase") not in ("ready", "rendering"):
+                raise ValueError(terr or "รอให้ Notebook Tunnel พร้อมรับเทค")
+        else:
+            pulse = worker_status(drive, session)
+            if not pulse or pulse.get("phase") not in ("ready", "rendering"):
+                raise ValueError("รอให้ Notebook พร้อมรับเทค")
         gpu = pulse.get("gpu", "l4")
         if (op == "upscale" or body.get("then_upscale")) and (gpu == "t4" or not pulse.get("upscale")):
             if gpu == "t4":
@@ -272,9 +299,9 @@ def reconcile(root, drive):
     if available and not session.get("worker"):
         session["worker"] = pulse["worker"]
         save(root, state)
-    active = [j for j in state["jobs"] if j["status"] in IN_FLIGHT]
+    active = [j for j in state["jobs"] if j["status"] in IN_FLIGHT and j.get("worker") != "tunnel"]
     if available and not any(j["session"] == current for j in active):
-        waiting = next((j for j in state["jobs"] if j["session"] == current and j["status"] == "queued"), None)
+        waiting = next((j for j in state["jobs"] if j["session"] == current and j["status"] == "queued" and j.get("worker") != "tunnel"), None)
         if waiting:
             waiting.update(status="sending",dispatch_at=time.time())
             save(root, state)  # Pin destination before publishing the request.

@@ -253,6 +253,20 @@ class H3TunnelIntegrationTests(unittest.TestCase):
         self.assertEqual(code_hl, 200)
         self.assertIn("items", json.loads(hl_raw.decode("utf-8")))
 
+        # 6. Verify portable _resolve_bstudio_root discovery across bstudio/bstuido + env override.
+        ws_alt = self.root / "alt_ws"
+        (ws_alt / "bstuido").mkdir(parents=True, exist_ok=True)
+        self.assertEqual(live_tunnel._resolve_bstudio_root(workspace_root=ws_alt), ws_alt / "bstuido")
+        prev_bs = os.environ.get("BSTUDIO_ROOT")
+        os.environ["BSTUDIO_ROOT"] = str(self.root)
+        try:
+            self.assertEqual(live_tunnel._resolve_bstudio_root(workspace_root=ws_alt), self.root)
+        finally:
+            if prev_bs is None:
+                os.environ.pop("BSTUDIO_ROOT", None)
+            else:
+                os.environ["BSTUDIO_ROOT"] = prev_bs
+
 
 if __name__ == "__main__":
     unittest.main()

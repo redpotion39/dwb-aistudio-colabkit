@@ -58,6 +58,19 @@ def invalidate_health_cache() -> None:
         _HEALTH_CACHE.update(key=None, ts=0.0, res=None, err="")
 
 
+def _resolve_bstudio_root(workspace_root: Path | None = None) -> Path:
+    """Resolve bstudio sibling directory from BSTUDIO_ROOT env, parent workspace, or fallback."""
+    override = os.environ.get("BSTUDIO_ROOT", "").strip()
+    if override:
+        return Path(override)
+    parent = Path(workspace_root) if workspace_root is not None else Path(__file__).resolve().parent.parent
+    for name in ("bstudio", "bstuido"):
+        cand = parent / name
+        if cand.is_dir():
+            return cand
+    return Path(r"D:\Vproject\bstudio")
+
+
 def save_tunnel_config(patch: dict[str, Any]) -> dict[str, Any]:
     cfg = load_tunnel_config()
     if "mode" in patch:
@@ -78,7 +91,7 @@ def save_tunnel_config(patch: dict[str, Any]) -> dict[str, Any]:
     dwb.save_json(path, cfg)
     invalidate_health_cache()
     if not os.environ.get("DWBKIT_TUNNEL_CONFIG") and not os.environ.get("BSTUDIO_COLAB_HUB_CONFIG") and cfg["mode"] == "tunnel" and cfg["server_url"]:
-        bs_hub = Path(os.environ.get("BSTUDIO_ROOT") or r"D:\Vproject\bstudio") / ".cache" / "colab_hub.json"
+        bs_hub = _resolve_bstudio_root() / ".cache" / "colab_hub.json"
         if bs_hub.parent.is_dir():
             dwb.save_json(bs_hub, {"server_url": cfg["server_url"], "api_token": cfg["api_token"]})
     return cfg
@@ -301,7 +314,7 @@ def reconcile_tunnel_root(root: Path, live_mod: Any, mutations_lock: Any) -> Non
 def get_system_health_matrix() -> dict[str, Any]:
     """Reuse BStudio Unified Hub cross-system probe, with safe standalone fallback."""
     import sys
-    bs_root = Path(os.environ.get("BSTUDIO_ROOT") or r"D:\Vproject\bstudio")
+    bs_root = _resolve_bstudio_root()
     if bs_root.is_dir() and str(bs_root) not in sys.path:
         sys.path.append(str(bs_root))
     try:

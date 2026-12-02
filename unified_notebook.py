@@ -247,6 +247,7 @@ import tempfile
 import wave
 from pathlib import Path
 
+import numpy as np
 import soundfile as sf
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -256,7 +257,7 @@ from h3_tunnel_routes import build_h3_router, h3_health_fields
 API_TOKEN = os.environ.get("BDUB_API_TOKEN", "").strip()
 REF_DIR = Path("/tmp/bdub_refs")
 REF_DIR.mkdir(parents=True, exist_ok=True)
-_TTS_MODELS, _ASR_MODEL, _QWEN3_MODELS = {}, None, {}
+_TTS_MODELS, _ASR_MODEL, _QWEN3_MODELS, _STEM_SESSION, _STEM_CFG = {}, None, {}, None, None
 _QWEN3_LANGS = {"Auto": "", "English": "en", "Chinese": "zh", "Japanese": "ja", "Korean": "ko", "German": "de", "French": "fr", "Russian": "ru", "Portuguese": "pt", "Spanish": "es", "Italian": "it"}
 
 
@@ -319,6 +320,113 @@ def to_48k_mono_wav(src: Path, dst: Path) -> Path:
     return dst
 
 
+def _decode_16k_mono_f32(path: Path) -> np.ndarray:
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(path), "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"],
+        capture_output=True, check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError(f"ffmpeg 16k decode failed: {proc.stderr.decode(errors='ignore')}")
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
+def _get_stem_session():
+    global _STEM_SESSION, _STEM_CFG
+    if _STEM_SESSION is not None and _STEM_CFG is not None:
+        return _STEM_SESSION, _STEM_CFG
+    import json as _json
+    import urllib.request as _ureq
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        dev, _ = detect_hardware()
+        pkg = "onnxruntime-gpu" if dev == "cuda" else "onnxruntime"
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg], check=True)
+        import onnxruntime as ort
+    mdir = Path("/tmp/bdub_models")
+    mdir.mkdir(parents=True, exist_ok=True)
+    onnx_p = mdir / "UVR-MDX-NET-Inst_HQ_3.onnx"
+    if not onnx_p.is_file() or onnx_p.stat().st_size < 10_000_000:
+        _ureq.urlretrieve("https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-MDX-NET-Inst_HQ_3.onnx", onnx_p)
+    h = hashlib.md5(onnx_p.read_bytes()).hexdigest()
+    meta_p = mdir / "model_data_new.json"
+    if not meta_p.is_file():
+        _ureq.urlretrieve("https://raw.githubusercontent.com/TRvlvr/application_data/main/mdx_model_data/model_data_new.json", meta_p)
+    all_meta = _json.loads(meta_p.read_text(encoding="utf-8"))
+    info = all_meta.get(h, {})
+    _STEM_CFG = {
+        "n_fft": int(info.get("mdx_n_fft_scale_set", 6144)),
+        "dim_f": int(info.get("mdx_dim_f_set", 3072)),
+        "dim_t": int(2 ** int(info.get("mdx_dim_t_set", 8))),
+        "compensate": float(info.get("compensate", 1.035)),
+        "primary_stem": str(info.get("primary_stem", "Instrumental")),
+    }
+    provs = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in ort.get_available_providers() else ["CPUExecutionProvider"]
+    _STEM_SESSION = ort.InferenceSession(str(onnx_p), providers=provs)
+    return _STEM_SESSION, _STEM_CFG
+
+
+def _run_mdx_stems(audio_bytes: bytes, filename: str) -> dict:
+    import torch
+    sess, cfg = _get_stem_session()
+    with tempfile.TemporaryDirectory() as td:
+        inp = Path(td) / (Path(filename).name or "mix.wav")
+        inp.write_bytes(audio_bytes)
+        p44 = subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(inp), "-ar", "44100", "-ac", "2", "-f", "f32le", "pipe:1"],
+            capture_output=True, check=False,
+        )
+        if p44.returncode != 0 or not p44.stdout:
+            raise RuntimeError(f"ffmpeg 44k decode failed: {p44.stderr.decode(errors='ignore')}")
+        pcm = np.frombuffer(p44.stdout, dtype=np.float32).reshape(-1, 2).T.copy()
+        n_samp = pcm.shape[1]
+        n_fft, dim_f, dim_t, hop = cfg["n_fft"], cfg["dim_f"], cfg["dim_t"], 1024
+        win = torch.hann_window(n_fft)
+        spec = torch.stft(torch.from_numpy(pcm), n_fft=n_fft, hop_length=hop, window=win, return_complex=True).numpy()
+        n_bins, n_frames = spec.shape[1], spec.shape[2]
+        max_bins = min(dim_f, n_bins)
+        step = max(1, dim_t // 2)
+        pad_f = max(dim_t - n_frames, 0)
+        if n_frames > dim_t and (n_frames - dim_t) % step:
+            pad_f = step - ((n_frames - dim_t) % step)
+        pspec = np.pad(spec, ((0, 0), (0, 0), (0, pad_f))) if pad_f > 0 else spec
+        tot = pspec.shape[2]
+        acc = np.zeros_like(pspec, dtype=np.complex64)
+        wacc = np.zeros(tot, dtype=np.float32)
+        half = dim_t // 2
+        taper = np.concatenate([np.linspace(0.05, 1.0, half, dtype=np.float32), np.linspace(1.0, 0.05, dim_t - half, dtype=np.float32)])
+        iname = sess.get_inputs()[0].name
+        for st in range(0, tot - dim_t + 1, step):
+            chk = pspec[:, :max_bins, st : st + dim_t]
+            ten = np.zeros((1, 4, dim_f, dim_t), dtype=np.float32)
+            ten[0, 0, :max_bins, :], ten[0, 1, :max_bins, :] = chk[0].real, chk[0].imag
+            ten[0, 2, :max_bins, :], ten[0, 3, :max_bins, :] = chk[1].real, chk[1].imag
+            pred = sess.run(None, {iname: ten})[0]
+            pc = np.stack([pred[0, 0, :max_bins, :] + 1j * pred[0, 1, :max_bins, :], pred[0, 2, :max_bins, :] + 1j * pred[0, 3, :max_bins, :]], axis=0).astype(np.complex64)
+            acc[:, :max_bins, st : st + dim_t] += pc * taper[None, None, :]
+            wacc[st : st + dim_t] += taper
+        acc /= np.maximum(wacc, 1e-6)[None, None, :]
+        pred_wav = torch.istft(torch.from_numpy(acc[:, :, :n_frames]), n_fft=n_fft, hop_length=hop, window=win, length=n_samp).numpy()
+        if cfg["primary_stem"].lower() == "vocals":
+            voc = np.clip(pred_wav * cfg["compensate"], -1.0, 1.0)
+            me = np.clip(pcm - voc, -1.0, 1.0)
+        else:
+            me = np.clip(pred_wav * cfg["compensate"], -1.0, 1.0)
+            voc = np.clip(pcm - me, -1.0, 1.0)
+        me_p, voc_p = Path(td) / "me48.wav", Path(td) / "voc16.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", "44100", "-ac", "2", "-i", "pipe:0", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(me_p)], input=me.T.astype(np.float32).tobytes(), check=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", "44100", "-ac", "2", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(voc_p)], input=voc.T.astype(np.float32).tobytes(), check=True)
+        rms = lambda a: round(float(20.0 * np.log10(max(float(np.sqrt(np.mean(a * a))), 1e-7))), 2)
+        return {
+            "me_48k_wav_b64": base64.b64encode(me_p.read_bytes()).decode("ascii"),
+            "vocals_16k_wav_b64": base64.b64encode(voc_p.read_bytes()).decode("ascii"),
+            "shot_dur_sec": round(n_samp / 44100.0, 4),
+            "me_rms_db": rms(me),
+            "vocals_rms_db": rms(voc),
+            "provider": "colab_mdx_" + ("cuda" if "CUDAExecutionProvider" in sess.get_providers() else "cpu"),
+        }
+
+
 def wav_duration(wav_bytes: bytes) -> float:
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
         return round(wf.getnframes() / float(wf.getframerate()), 4)
@@ -373,6 +481,11 @@ class ASRBody(BaseModel):
     expected_text: str | None = None
 
 
+class StemsBody(BaseModel):
+    audio_b64: str = Field(min_length=1)
+    filename: str = "mix.wav"
+
+
 app = FastAPI(title="bdub + H3 Unified Colab Worker")
 app.include_router(build_h3_router(verify_token))
 
@@ -382,7 +495,7 @@ def health():
     dev, hw = detect_hardware()
     return {
         "status": "ok", "tts_provider": "f5_tts_th", "asr_provider": "faster_whisper",
-        "qwen3_supported": True, "device": dev, "gpu": hw, "auth_required": bool(API_TOKEN), **h3_health_fields(),
+        "qwen3_supported": True, "stems_supported": True, "device": dev, "gpu": hw, "auth_required": bool(API_TOKEN), **h3_health_fields(),
     }
 
 
@@ -411,7 +524,7 @@ def tts_endpoint(body: TTSBody):
             with tempfile.TemporaryDirectory() as td:
                 p = Path(td) / "align.wav"
                 p.write_bytes(wav_bytes)
-                segs, _ = get_asr().transcribe(str(p), language=_QWEN3_LANGS.get(q_lang) or None, beam_size=5, word_timestamps=True, vad_filter=True)
+                segs, _ = get_asr().transcribe(_decode_16k_mono_f32(p), language=_QWEN3_LANGS.get(q_lang) or None, beam_size=5, word_timestamps=True, vad_filter=True)
                 for seg in segs:
                     for w in getattr(seg, "words", None) or []:
                         txt = (w.word or "").strip()
@@ -439,7 +552,7 @@ def tts_endpoint(body: TTSBody):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "align.wav"
             p.write_bytes(wav_bytes)
-            segs, _ = get_asr().transcribe(str(p), language="th", beam_size=5, word_timestamps=True, vad_filter=True)
+            segs, _ = get_asr().transcribe(_decode_16k_mono_f32(p), language="th", beam_size=5, word_timestamps=True, vad_filter=True)
             for seg in segs:
                 for w in getattr(seg, "words", None) or []:
                     txt = (w.word or "").strip()
@@ -455,7 +568,7 @@ def asr_endpoint(body: ASRBody):
     with tempfile.TemporaryDirectory() as td:
         inp = Path(td) / f"in{suffix}"
         inp.write_bytes(audio_bytes)
-        seg_iter, info = get_asr().transcribe(str(inp), language=body.language or None, beam_size=5, word_timestamps=True, vad_filter=True)
+        seg_iter, info = get_asr().transcribe(_decode_16k_mono_f32(inp), language=body.language or None, beam_size=5, word_timestamps=True, vad_filter=True)
         segments, word_timings, texts = [], [], []
         for seg in seg_iter:
             t = (seg.text or "").strip()
@@ -470,11 +583,19 @@ def asr_endpoint(body: ASRBody):
     cer = compute_cer(body.expected_text, full_text) if body.expected_text is not None else None
     decision = None if cer is None else ("keep_native" if full_text and cer <= 0.18 else "dub_recommended")
     return {"text": full_text, "language": getattr(info, "language", body.language), "segments": segments, "word_timings": word_timings, "cer": cer, "decision": decision}
+
+
+@app.post("/v1/stems", dependencies=[Depends(verify_token)])
+def stems_endpoint(body: StemsBody):
+    return _run_mdx_stems(base64.b64decode(body.audio_b64), body.filename)
 '''
 
-TUNNEL_LAUNCHER_CODE = r'''import os
+TUNNEL_LAUNCHER_CODE = r'''import json
+import os
+import queue
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -484,14 +605,23 @@ from pathlib import Path
 
 subprocess.run(["pkill", "-f", "bdub_colab_server:app"], stderr=subprocess.DEVNULL)
 subprocess.run(["pkill", "-f", "cloudflared tunnel"], stderr=subprocess.DEVNULL)
+subprocess.run(["pkill", "-f", "nokey@localhost.run"], stderr=subprocess.DEVNULL)
+subprocess.run(["pkill", "-f", "a.pinggy.io"], stderr=subprocess.DEVNULL)
+subprocess.run(["pkill", "-f", "serveo.net"], stderr=subprocess.DEVNULL)
+subprocess.run(["pkill", "-f", "localtunnel"], stderr=subprocess.DEVNULL)
+subprocess.run(["pkill", "-f", "ngrok"], stderr=subprocess.DEVNULL)
 
 cf_bin = Path("/usr/local/bin/cloudflared")
+cf_download_err = None
 if not cf_bin.is_file() or cf_bin.stat().st_size < 1_000_000:
-    subprocess.run(
-        ["curl", "-fsSL", "-o", str(cf_bin), "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
-        check=True,
-    )
-    cf_bin.chmod(0o755)
+    try:
+        subprocess.run(
+            ["curl", "-fsSL", "-o", str(cf_bin), "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
+            check=True,
+        )
+        cf_bin.chmod(0o755)
+    except Exception as exc:
+        cf_download_err = f"cloudflared download failed: {exc}"
 
 token = secrets.token_urlsafe(24)
 env = dict(os.environ, BDUB_API_TOKEN=token, PYTHONPATH="/content:/content/dwbkit")
@@ -533,52 +663,287 @@ else:
     uvicorn_reader.join(timeout=2)
     raise RuntimeError(f"uvicorn did not become healthy:\n{''.join(uvicorn_logs[-25:])}")
 
-public_url = None
-tunnel_proc = None
-last_logs = []
-for _attempt in range(1, 4):
-    tunnel_proc = subprocess.Popen(
-        [str(cf_bin), "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:8765"],
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_TUNNEL_HEADERS = {
+    "User-Agent": "bdub-tunnel-check/1.0",
+    "X-Pinggy-No-Screen": "1",
+    "ngrok-skip-browser-warning": "1",
+    "bypass-tunnel-reminder": "true",
+}
+
+
+def _get_secret(name):
+    val = (os.environ.get(name) or "").strip()
+    if val:
+        return val
+    try:
+        from google.colab import userdata
+        return (userdata.get(name) or "").strip()
+    except Exception:
+        return ""
+
+
+def _verify_public_health(url):
+    target = url.rstrip("/") + "/health"
+    for _ in range(3):
+        try:
+            req = urllib.request.Request(target, headers=_TUNNEL_HEADERS)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if isinstance(data, dict) and data.get("status") == "ok":
+                        return True
+        except Exception:
+            time.sleep(1.5)
+    return False
+
+
+def _stop_proc(proc):
+    if not proc:
+        return
+    st_in = getattr(proc, "stdin", None)
+    if st_in:
+        try:
+            st_in.close()
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=4)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _launch_and_match(cmd, pattern, timeout_sec, label, stop_on_429=False, fixed_url=None, keep_stdin_open=False):
+    proc = subprocess.Popen(
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        stdin=subprocess.PIPE if keep_stdin_open else subprocess.DEVNULL,
         text=True,
+        bufsize=1,
     )
-    last_logs = []
-    deadline = time.monotonic() + 30
+    q = queue.Queue()
+    drained = threading.Event()
+
+    def _reader():
+        if not proc.stdout:
+            return
+        for ln in proc.stdout:
+            if not drained.is_set():
+                q.put(ln)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    logs = []
+    seen_rate_limit = False
+    deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        line = tunnel_proc.stdout.readline()
-        if not line:
-            if tunnel_proc.poll() is not None:
+        try:
+            line = q.get(timeout=0.25)
+        except queue.Empty:
+            if proc.poll() is not None:
                 break
-            time.sleep(0.1)
             continue
-        last_logs.append(line.rstrip())
-        m = re.search(r"https://[a-zA-Z0-9\-]+\.trycloudflare\.com", line)
-        if m:
-            public_url = m.group(0)
+        clean = _ANSI_RE.sub("", line).rstrip()
+        if clean:
+            logs.append(clean)
+        if stop_on_429 and ("429" in clean or "Tunnelstore" in clean):
+            seen_rate_limit = True
             break
-    if public_url:
-        break
-    tunnel_proc.terminate()
-    tunnel_proc.wait(timeout=5)
-    time.sleep(2)
+        candidates = []
+        if fixed_url:
+            if re.search(pattern, clean):
+                candidates.append(fixed_url)
+        else:
+            for m in re.finditer(pattern, clean):
+                u = m.group(0)
+                if "dashboard.pinggy.io" in u or "admin.localhost.run" in u:
+                    continue
+                candidates.append(u)
+        for cand in candidates:
+            if _verify_public_health(cand):
+                drained.set()
+                return proc, cand, logs, False
+            logs.append(f"[{label}] health check failed for {cand}")
+    rc = proc.poll()
+    _stop_proc(proc)
+    if not seen_rate_limit:
+        logs.append(f"[{label}] exited rc={rc}" if rc is not None else f"[{label}] timed out after {timeout_sec}s")
+    return None, None, logs, seen_rate_limit
 
+
+def _start_ngrok(auth_token):
+    try:
+        from pyngrok import ngrok
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pyngrok"], check=True)
+        from pyngrok import ngrok
+    ngrok.set_auth_token(auth_token)
+    tun = ngrok.connect(8765, "http")
+    url = str(getattr(tun, "public_url", "") or "").rstrip("/")
+    if url.startswith("http://"):
+        url = "https://" + url[7:]
+    if not url or not _verify_public_health(url):
+        try:
+            ngrok.disconnect(url)
+        except Exception:
+            pass
+        return None, None
+
+    class _NgrokProc:
+        stdin = None
+        def terminate(self):
+            try:
+                ngrok.disconnect(url)
+                ngrok.kill()
+            except Exception:
+                pass
+        def wait(self, timeout=None):
+            return 0
+        def kill(self):
+            self.terminate()
+
+    return _NgrokProc(), url
+
+
+def _start_tunnel():
+    pref = (_get_secret("TUNNEL_PROVIDER") or "auto").lower()
+    cf_token = _get_secret("CF_TUNNEL_TOKEN")
+    cf_url = _get_secret("CF_TUNNEL_URL").rstrip("/")
+    ngrok_token = _get_secret("NGROK_AUTHTOKEN")
+    all_logs = []
+    if cf_download_err:
+        all_logs.append(cf_download_err)
+
+    if cf_token and cf_url and cf_bin.is_file() and pref in ("auto", "cloudflare", "cf-named"):
+        print("Trying Cloudflare Named Tunnel...", flush=True)
+        proc, url, logs, _ = _launch_and_match(
+            [str(cf_bin), "tunnel", "--no-autoupdate", "run", "--token", cf_token],
+            r"Registered tunnel connection",
+            25,
+            "cloudflare-named",
+            fixed_url=cf_url,
+        )
+        all_logs.extend(logs[-10:])
+        if proc and url:
+            return proc, url, "cloudflare-named", all_logs
+
+    if ngrok_token and pref in ("auto", "ngrok"):
+        print("Trying ngrok Tunnel...", flush=True)
+        try:
+            proc, url = _start_ngrok(ngrok_token)
+            if proc and url:
+                return proc, url, "ngrok", all_logs
+            all_logs.append("[ngrok] health check failed")
+        except Exception as exc:
+            all_logs.append(f"[ngrok] failed: {exc}")
+
+    if cf_bin.is_file() and pref in ("auto", "cloudflare"):
+        for attempt in range(1, 3):
+            print(f"Trying Cloudflare Quick Tunnel (attempt {attempt}/2)...", flush=True)
+            proc, url, logs, hit_429 = _launch_and_match(
+                [str(cf_bin), "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:8765"],
+                r"https://[a-zA-Z0-9\-]+\.trycloudflare\.com",
+                25,
+                "cloudflare",
+                stop_on_429=True,
+            )
+            all_logs.extend(logs[-10:])
+            if proc and url:
+                return proc, url, "cloudflare", all_logs
+            if hit_429:
+                if attempt == 1:
+                    print("Cloudflare Quick Tunnel returned 429; retrying once in 3s before fallback...", flush=True)
+                    time.sleep(3)
+                else:
+                    print("Cloudflare Quick Tunnel rate-limited (429); switching to fallback tunnel...", flush=True)
+                    break
+
+    if shutil.which("ssh") and pref in ("auto", "pinggy"):
+        print("Trying Pinggy SSH tunnel (port 443)...", flush=True)
+        proc, url, logs, _ = _launch_and_match(
+            [
+                "ssh", "-p", "443", "-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=12", "-o", "ExitOnForwardFailure=yes",
+                "-R", "0:127.0.0.1:8765", "a.pinggy.io",
+            ],
+            r"https://[a-zA-Z0-9.\-]+\.pinggy\.(?:link|io|online)",
+            22,
+            "pinggy",
+            keep_stdin_open=True,
+        )
+        all_logs.extend(logs[-10:])
+        if proc and url:
+            return proc, url, "pinggy", all_logs
+
+    if shutil.which("ssh") and pref in ("auto", "localhost.run", "lhr"):
+        print("Trying localhost.run SSH tunnel...", flush=True)
+        proc, url, logs, _ = _launch_and_match(
+            [
+                "ssh", "-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=12", "-o", "ExitOnForwardFailure=yes",
+                "-R", "80:127.0.0.1:8765", "nokey@localhost.run",
+            ],
+            r"https://[a-zA-Z0-9.\-]+\.(?:lhr\.life|localhost\.run)",
+            22,
+            "localhost.run",
+            keep_stdin_open=True,
+        )
+        all_logs.extend(logs[-10:])
+        if proc and url:
+            return proc, url, "localhost.run", all_logs
+
+    if shutil.which("ssh") and pref in ("auto", "serveo"):
+        print("Trying Serveo SSH tunnel (port 443)...", flush=True)
+        proc, url, logs, _ = _launch_and_match(
+            [
+                "ssh", "-p", "443", "-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=12", "-o", "ExitOnForwardFailure=yes",
+                "-R", "80:127.0.0.1:8765", "serveo.net",
+            ],
+            r"https://[a-zA-Z0-9.\-]+\.(?:serveo\.net|serveousercontent\.com)",
+            22,
+            "serveo",
+            keep_stdin_open=True,
+        )
+        all_logs.extend(logs[-10:])
+        if proc and url:
+            return proc, url, "serveo", all_logs
+
+    if shutil.which("npx") and pref in ("auto", "localtunnel", "lt"):
+        print("Trying LocalTunnel over HTTPS...", flush=True)
+        proc, url, logs, _ = _launch_and_match(
+            ["npx", "--yes", "localtunnel", "--port", "8765"],
+            r"https://[a-zA-Z0-9.\-]+\.loca\.lt",
+            30,
+            "localtunnel",
+            keep_stdin_open=True,
+        )
+        all_logs.extend(logs[-10:])
+        if proc and url:
+            return proc, url, "localtunnel", all_logs
+
+    return None, None, None, all_logs
+
+
+tunnel_proc, public_url, tunnel_provider, last_logs = _start_tunnel()
 if not public_url:
-    uvicorn_proc.terminate()
-    raise RuntimeError("Failed to obtain Cloudflare Quick Tunnel URL.\n" + "\n".join(last_logs[-20:]))
-
-
-def _drain_tunnel(proc):
-    for _ in proc.stdout:
-        pass
-
-
-threading.Thread(target=_drain_tunnel, args=(tunnel_proc,), daemon=True).start()
+    _stop_proc(uvicorn_proc)
+    raise RuntimeError(
+        "Failed to obtain public Tunnel URL from all providers.\n"
+        "Tip: Add NGROK_AUTHTOKEN (or CF_TUNNEL_TOKEN + CF_TUNNEL_URL) in Colab Secrets (key icon on left sidebar) to avoid shared-IP 429 rate limits permanently.\n"
+        + "\n".join(last_logs[-20:])
+    )
 
 print("=" * 64)
 print("Unified bdub + H3 Colab Worker READY! Paste into BOTH bdub (4198) & h3 (4197):")
 print(f"Tunnel URL : {public_url}")
 print(f"API_TOKEN  : {token}")
+print(f"Provider   : {tunnel_provider}")
 print("=" * 64)
 
 for ln in uvicorn_logs:
@@ -588,8 +953,8 @@ ready_to_stream.set()
 try:
     uvicorn_proc.wait()
 finally:
-    tunnel_proc.terminate()
-    uvicorn_proc.terminate()
+    _stop_proc(tunnel_proc)
+    _stop_proc(uvicorn_proc)
 '''
 
 
@@ -639,6 +1004,7 @@ def build_unified_notebook(h3_root: str | Path, title: str = "bdub-h3-unified-co
                 "!apt-get -qq install -y sox libsox-fmt-all >/dev/null 2>&1 || true\n"
                 "!pip install --no-deps f5-tts-th\n"
                 '!pip install --prefer-binary cached_path jieba pydub pypinyin torchdiffeq vocos "x_transformers>=1.31.14" pythainlp python-crfsuite ssg faster-whisper soundfile fastapi uvicorn\n'
+                "!pip install -q --prefer-binary onnxruntime-gpu || pip install -q --prefer-binary onnxruntime\n"
                 "!pip install -q --prefer-binary qwen-tts\n"
                 "!curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64\n"
                 "!chmod +x /usr/local/bin/cloudflared\n"

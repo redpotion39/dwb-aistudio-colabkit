@@ -238,6 +238,15 @@ class H3TunnelIntegrationTests(unittest.TestCase):
                 ast.parse(ns["H3_ROUTES"], filename="h3_tunnel_routes.py")
                 ast.parse(ns["SERVER_CODE"], filename="bdub_colab_server.py")
 
+        # Verify hardened tunnel fallback cascade & bypass headers.
+        launcher_src = "".join(nb["cells"][-1]["source"])
+        for marker in ("keep_stdin_open", "_ANSI_RE", "serveo.net", "NGROK_AUTHTOKEN", "localtunnel"):
+            self.assertIn(marker, launcher_src)
+        cli_hdrs = live_tunnel.TunnelClient("http://127.0.0.1:8765", api_token="tok")._headers()
+        self.assertEqual(cli_hdrs.get("X-Pinggy-No-Screen"), "1")
+        self.assertEqual(cli_hdrs.get("ngrok-skip-browser-warning"), "1")
+        self.assertEqual(cli_hdrs.get("bypass-tunnel-reminder"), "true")
+
         # 5. Validate standardized JSON I/O (BOM read tolerance + Thai + trailing LF) & /api/system-health.
         import dwb
         jp = self.root / "std_h3.json"

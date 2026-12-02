@@ -106,7 +106,11 @@ class TunnelClient:
         self.timeout = float(timeout)
 
     def _headers(self, json_body: bool = True) -> dict[str, str]:
-        h: dict[str, str] = {}
+        h: dict[str, str] = {
+            "X-Pinggy-No-Screen": "1",
+            "ngrok-skip-browser-warning": "1",
+            "bypass-tunnel-reminder": "true",
+        }
         if json_body:
             h["Content-Type"] = "application/json"
         if self.api_token:

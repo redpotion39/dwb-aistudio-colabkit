@@ -243,6 +243,7 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -298,11 +299,51 @@ def get_tts(version: str = "v1"):
     return _TTS_MODELS[ver]
 
 
-def get_asr():
+def _preload_nvidia_cu12_libs():
+    import ctypes
+    import site
+
+    roots = []
+    try:
+        roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        roots.append(site.getusersitepackages())
+    except Exception:
+        pass
+    lib_dirs = []
+    so_files = []
+    for root in roots:
+        for sub in ("nvidia/cublas/lib", "nvidia/cudnn/lib"):
+            d = Path(root) / sub
+            if d.is_dir():
+                ds = str(d)
+                if ds not in lib_dirs:
+                    lib_dirs.append(ds)
+                so_files.extend(sorted(d.glob("libcublas*.so.12*")))
+                so_files.extend(sorted(d.glob("libcudnn*.so*")))
+    if lib_dirs:
+        cur = os.environ.get("LD_LIBRARY_PATH", "")
+        parts = [p for p in cur.split(":") if p]
+        for ds in lib_dirs:
+            if ds not in parts:
+                parts.insert(0, ds)
+        os.environ["LD_LIBRARY_PATH"] = ":".join(parts)
+    for so_path in so_files:
+        try:
+            ctypes.CDLL(str(so_path), mode=ctypes.RTLD_GLOBAL)
+        except Exception:
+            pass
+
+
+def get_asr(force_cpu: bool = False):
     global _ASR_MODEL
-    if _ASR_MODEL is None:
+    if _ASR_MODEL is None or force_cpu:
+        dev, _ = ("cpu", "CPU fallback") if force_cpu else detect_hardware()
+        if dev == "cuda":
+            _preload_nvidia_cu12_libs()
         from faster_whisper import WhisperModel
-        dev, _ = detect_hardware()
         if dev == "cuda":
             try:
                 _ASR_MODEL = WhisperModel("Vinxscribe/biodatlab-whisper-th-large-v3-faster", device="cuda", compute_type="float16")
@@ -311,6 +352,17 @@ def get_asr():
         else:
             _ASR_MODEL = WhisperModel("small", device="cpu", compute_type="int8")
     return _ASR_MODEL
+
+
+def _transcribe_safe(audio_arr, **kwargs):
+    try:
+        segs, info = get_asr().transcribe(audio_arr, **kwargs)
+        return list(segs), info
+    except RuntimeError as exc:
+        if any(k in str(exc).lower() for k in ("libcublas", "libcudnn", "cuda", "cublas")):
+            segs, info = get_asr(force_cpu=True).transcribe(audio_arr, **kwargs)
+            return list(segs), info
+        raise
 
 
 def to_48k_mono_wav(src: Path, dst: Path) -> Path:
@@ -521,15 +573,18 @@ def tts_endpoint(body: TTSBody):
             wav_bytes = out_48k.read_bytes()
         word_timings = []
         if body.align_words:
-            with tempfile.TemporaryDirectory() as td:
-                p = Path(td) / "align.wav"
-                p.write_bytes(wav_bytes)
-                segs, _ = get_asr().transcribe(_decode_16k_mono_f32(p), language=_QWEN3_LANGS.get(q_lang) or None, beam_size=5, word_timestamps=True, vad_filter=True)
-                for seg in segs:
-                    for w in getattr(seg, "words", None) or []:
-                        txt = (w.word or "").strip()
-                        if txt:
-                            word_timings.append({"text": txt, "start": round(float(w.start), 3), "end": round(max(float(w.start) + 0.02, float(w.end)), 3)})
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    p = Path(td) / "align.wav"
+                    p.write_bytes(wav_bytes)
+                    segs, _ = _transcribe_safe(_decode_16k_mono_f32(p), language=_QWEN3_LANGS.get(q_lang) or None, beam_size=5, word_timestamps=True, vad_filter=True)
+                    for seg in segs:
+                        for w in getattr(seg, "words", None) or []:
+                            txt = (w.word or "").strip()
+                            if txt:
+                                word_timings.append({"text": txt, "start": round(float(w.start), 3), "end": round(max(float(w.start) + 0.02, float(w.end)), 3)})
+            except Exception as exc:
+                print(f"[warn] qwen3 align_words skipped: {exc}", flush=True)
         return {"audio_wav_b64": base64.b64encode(wav_bytes).decode("ascii"), "word_timings": word_timings, "duration_sec": wav_duration(wav_bytes), "provider": "qwen3_tts"}
 
     if not body.ref_audio_b64:
@@ -549,15 +604,18 @@ def tts_endpoint(body: TTSBody):
         wav_bytes = out_48k.read_bytes()
     word_timings = []
     if body.align_words:
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "align.wav"
-            p.write_bytes(wav_bytes)
-            segs, _ = get_asr().transcribe(_decode_16k_mono_f32(p), language="th", beam_size=5, word_timestamps=True, vad_filter=True)
-            for seg in segs:
-                for w in getattr(seg, "words", None) or []:
-                    txt = (w.word or "").strip()
-                    if txt:
-                        word_timings.append({"text": txt, "start": round(float(w.start), 3), "end": round(max(float(w.start) + 0.02, float(w.end)), 3)})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "align.wav"
+                p.write_bytes(wav_bytes)
+                segs, _ = _transcribe_safe(_decode_16k_mono_f32(p), language="th", beam_size=5, word_timestamps=True, vad_filter=True)
+                for seg in segs:
+                    for w in getattr(seg, "words", None) or []:
+                        txt = (w.word or "").strip()
+                        if txt:
+                            word_timings.append({"text": txt, "start": round(float(w.start), 3), "end": round(max(float(w.start) + 0.02, float(w.end)), 3)})
+        except Exception as exc:
+            print(f"[warn] f5 align_words skipped: {exc}", flush=True)
     return {"audio_wav_b64": base64.b64encode(wav_bytes).decode("ascii"), "word_timings": word_timings, "duration_sec": wav_duration(wav_bytes), "provider": "f5_tts_th"}
 
 
@@ -568,7 +626,7 @@ def asr_endpoint(body: ASRBody):
     with tempfile.TemporaryDirectory() as td:
         inp = Path(td) / f"in{suffix}"
         inp.write_bytes(audio_bytes)
-        seg_iter, info = get_asr().transcribe(_decode_16k_mono_f32(inp), language=body.language or None, beam_size=5, word_timestamps=True, vad_filter=True)
+        seg_iter, info = _transcribe_safe(_decode_16k_mono_f32(inp), language=body.language or None, beam_size=5, word_timestamps=True, vad_filter=True)
         segments, word_timings, texts = [], [], []
         for seg in seg_iter:
             t = (seg.text or "").strip()
@@ -625,6 +683,26 @@ if not cf_bin.is_file() or cf_bin.stat().st_size < 1_000_000:
 
 token = secrets.token_urlsafe(24)
 env = dict(os.environ, BDUB_API_TOKEN=token, PYTHONPATH="/content:/content/dwbkit")
+import site as _site
+_nv_roots = []
+try:
+    _nv_roots.extend(_site.getsitepackages())
+except Exception:
+    pass
+try:
+    _nv_roots.append(_site.getusersitepackages())
+except Exception:
+    pass
+_nv_libs = []
+for _r in _nv_roots:
+    _nv_base = Path(_r) / "nvidia"
+    if _nv_base.is_dir():
+        for _ld in sorted(_nv_base.glob("*/lib")):
+            if _ld.is_dir() and str(_ld) not in _nv_libs:
+                _nv_libs.append(str(_ld))
+if _nv_libs:
+    _cur_ld = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
+    env["LD_LIBRARY_PATH"] = ":".join(_nv_libs + [p for p in _cur_ld if p not in _nv_libs])
 uvicorn_proc = subprocess.Popen(
     [sys.executable, "-m", "uvicorn", "bdub_colab_server:app", "--app-dir", "/content", "--host", "127.0.0.1", "--port", "8765"],
     env=env,
@@ -782,8 +860,28 @@ def _start_ngrok(auth_token):
     except ImportError:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pyngrok"], check=True)
         from pyngrok import ngrok
+    try:
+        ngrok.kill()
+    except Exception:
+        pass
     ngrok.set_auth_token(auth_token)
-    tun = ngrok.connect(8765, "http")
+    tun = None
+    last_exc = None
+    for attempt in range(2):
+        try:
+            tun = ngrok.connect(8765, "http")
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                print(f"[ngrok] attempt 1 failed ({exc}); cleaning up & retrying in 3s...", flush=True)
+                try:
+                    ngrok.kill()
+                except Exception:
+                    pass
+                time.sleep(3)
+    if tun is None:
+        raise RuntimeError(str(last_exc))
     url = str(getattr(tun, "public_url", "") or "").rstrip("/")
     if url.startswith("http://"):
         url = "https://" + url[7:]
@@ -838,9 +936,13 @@ def _start_tunnel():
             proc, url = _start_ngrok(ngrok_token)
             if proc and url:
                 return proc, url, "ngrok", all_logs
-            all_logs.append("[ngrok] health check failed")
+            msg = "[ngrok] health check failed"
+            print(msg, flush=True)
+            all_logs.append(msg)
         except Exception as exc:
-            all_logs.append(f"[ngrok] failed: {exc}")
+            msg = f"[ngrok] failed: {exc}"
+            print(msg, flush=True)
+            all_logs.append(msg)
 
     if cf_bin.is_file() and pref in ("auto", "cloudflare"):
         for attempt in range(1, 3):
@@ -868,7 +970,7 @@ def _start_tunnel():
         proc, url, logs, _ = _launch_and_match(
             [
                 "ssh", "-p", "443", "-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=12", "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "ConnectTimeout=12", "-o", "ExitOnForwardFailure=yes",
                 "-R", "0:127.0.0.1:8765", "a.pinggy.io",
             ],
             r"https://[a-zA-Z0-9.\-]+\.pinggy\.(?:link|io|online)",
@@ -885,7 +987,7 @@ def _start_tunnel():
         proc, url, logs, _ = _launch_and_match(
             [
                 "ssh", "-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=12", "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "ConnectTimeout=12", "-o", "ExitOnForwardFailure=yes",
                 "-R", "80:127.0.0.1:8765", "nokey@localhost.run",
             ],
             r"https://[a-zA-Z0-9.\-]+\.(?:lhr\.life|localhost\.run)",
@@ -902,7 +1004,7 @@ def _start_tunnel():
         proc, url, logs, _ = _launch_and_match(
             [
                 "ssh", "-p", "443", "-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=12", "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "ConnectTimeout=12", "-o", "ExitOnForwardFailure=yes",
                 "-R", "80:127.0.0.1:8765", "serveo.net",
             ],
             r"https://[a-zA-Z0-9.\-]+\.(?:serveo\.net|serveousercontent\.com)",
@@ -1003,7 +1105,7 @@ def build_unified_notebook(h3_root: str | Path, title: str = "bdub-h3-unified-co
                 '!nvidia-smi || echo "No GPU detected - running in CPU test mode (bdub only)"\n'
                 "!apt-get -qq install -y sox libsox-fmt-all >/dev/null 2>&1 || true\n"
                 "!pip install --no-deps f5-tts-th\n"
-                '!pip install --prefer-binary cached_path jieba pydub pypinyin torchdiffeq vocos "x_transformers>=1.31.14" pythainlp python-crfsuite ssg faster-whisper soundfile fastapi uvicorn\n'
+                '!pip install --prefer-binary cached_path jieba pydub pypinyin torchdiffeq vocos "x_transformers>=1.31.14" pythainlp python-crfsuite ssg faster-whisper soundfile fastapi uvicorn pyngrok nvidia-cublas-cu12 nvidia-cudnn-cu12\n'
                 "!pip install -q --prefer-binary onnxruntime-gpu || pip install -q --prefer-binary onnxruntime\n"
                 "!pip install -q --prefer-binary qwen-tts\n"
                 "!curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64\n"

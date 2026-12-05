@@ -1127,7 +1127,11 @@ finally:
 '''
 
 
-def build_unified_notebook(h3_root: str | Path, title: str = "bdub-h3-unified-colab") -> dict[str, Any]:
+def build_unified_notebook(
+    h3_root: str | Path,
+    title: str = "bdub-h3-unified-colab",
+    gpu_type: str = "L4",
+) -> dict[str, Any]:
     """Build a single Colab nbformat-4 notebook serving H3 video + bdub TTS/ASR behind API_TOKEN."""
     root = Path(h3_root)
     setup_parts = [
@@ -1157,7 +1161,7 @@ def build_unified_notebook(h3_root: str | Path, title: str = "bdub-h3-unified-co
         "nbformat_minor": 4,
         "metadata": {
             "accelerator": "GPU",
-            "colab": {"name": f"{title}.ipynb", "gpuType": "T4", "provenance": []},
+            "colab": {"name": f"{title}.ipynb", "gpuType": gpu_type, "provenance": []},
             "kernelspec": {"display_name": "Python 3", "name": "python3"},
             "language_info": {"name": "python"},
         },
@@ -1188,7 +1192,11 @@ def build_unified_notebook(h3_root: str | Path, title: str = "bdub-h3-unified-co
     }
 
 
-def build_dub_only_notebook(h3_root: str | Path, title: str = "bdub_voxcpm2_voice_only") -> dict[str, Any]:
+def build_dub_only_notebook(
+    h3_root: str | Path,
+    title: str = "bdub_voxcpm2_voice_only",
+    gpu_type: str = "T4",
+) -> dict[str, Any]:
     """Build a lightweight fast-boot Colab notebook for voice-only dubbing (VoxCPM2 + faster-whisper + ngrok)."""
     root = Path(h3_root)
     setup_parts = ["from pathlib import Path\n"]
@@ -1208,7 +1216,7 @@ def build_dub_only_notebook(h3_root: str | Path, title: str = "bdub_voxcpm2_voic
         "nbformat_minor": 4,
         "metadata": {
             "accelerator": "GPU",
-            "colab": {"name": f"{title}.ipynb", "gpuType": "T4", "provenance": []},
+            "colab": {"name": f"{title}.ipynb", "gpuType": gpu_type, "provenance": []},
             "kernelspec": {"display_name": "Python 3", "name": "python3"},
             "language_info": {"name": "python"},
         },

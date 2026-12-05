@@ -48,12 +48,14 @@ def _sha256_file(path: Path) -> str:
 
 
 def lipsync_health_fields() -> dict[str, Any]:
-    """Return MuseTalk lip-sync status fields merged into /health."""
+    """Return MuseTalk + LatentSync + CodeFormer lip-sync status fields merged into /health."""
     with _LOCK:
         cur = dict(_CURRENT)
     return {
         "lipsync_supported": True,
         "lipsync_engine": "musetalk_1.5",
+        "lipsync_engines": ["musetalk", "latentsync"],
+        "codeformer_supported": True,
         "lipsync_installed": (MUSETALK_DIR / "scripts" / "inference.py").is_file(),
         "lipsync_phase": cur["phase"],
         "lipsync_job": cur["job"],
@@ -208,10 +210,11 @@ def _normalize_inputs(box: Path, raw_vid: Path, raw_aud: Path, fps: int) -> tupl
 
 
 def _run_musetalk_job(job: dict[str, Any], box: Path, report: Callable[[str], None]) -> Path:
-    """Execute MuseTalk v1.5 inference in a subprocess and return output MP4 path."""
+    """Execute MuseTalk v1.5 or LatentSync v1.6 (+ optional CodeFormer) and return output MP4 path."""
+    engine = str(job.get("engine") or "musetalk").strip().lower()
+    restore_face = bool(job.get("restore_face", False))
     if _RELEASE_GPU_CB is not None:
-        _RELEASE_GPU_CB("musetalk")
-    mt_dir = _ensure_musetalk_installed(report)
+        _RELEASE_GPU_CB(engine)
     fps = int(job.get("fps") or 25)
     batch_size = max(1, min(16, int(job.get("batch_size") or 8)))
     bbox_shift = int(job.get("bbox_shift") or 0)
@@ -221,78 +224,90 @@ def _run_musetalk_job(job: dict[str, Any], box: Path, report: Callable[[str], No
     raw_aud = box / "source_audio.bin"
     norm_vid, aud_16k = _normalize_inputs(box, raw_vid, raw_aud, fps=fps)
 
-    out_dir = box / "musetalk_out"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cfg_yaml = box / "inference_config.yaml"
-    cfg_lines = [
-        "task_0:",
-        f'  video_path: "{norm_vid}"',
-        f'  audio_path: "{aud_16k}"',
-        f"  bbox_shift: {bbox_shift}",
-    ]
-    cfg_yaml.write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+    if engine == "latentsync":
+        from colab_lipsync_pro import run_latentsync_job
 
-    cmd = [
-        sys.executable, "-m", "scripts.inference",
-        "--inference_config", str(cfg_yaml),
-        "--result_dir", str(out_dir),
-        "--unet_model_path", str(mt_dir / "models" / "musetalkV15" / "unet.pth"),
-        "--unet_config", str(mt_dir / "models" / "musetalkV15" / "musetalk.json"),
-        "--version", "v15",
-        "--fps", str(fps),
-        "--batch_size", str(batch_size),
-        "--use_float16",
-    ]
-    if papercut_mode:
-        # Gentle cheek/jaw padding preserves stylized 2D/2.5D papercut face outlines.
-        cmd.extend(["--left_cheek_width", "60", "--right_cheek_width", "60", "--extra_margin", "12"])
+        raw_synced = run_latentsync_job(norm_vid, aud_16k, box / "latentsync_raw.mp4", report)
+    else:
+        mt_dir = _ensure_musetalk_installed(report)
+        out_dir = box / "musetalk_out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cfg_yaml = box / "inference_config.yaml"
+        cfg_lines = [
+            "task_0:",
+            f'  video_path: "{norm_vid}"',
+            f'  audio_path: "{aud_16k}"',
+            f"  bbox_shift: {bbox_shift}",
+        ]
+        cfg_yaml.write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
 
-    report(f"กำลังรัน MuseTalk v1.5 (fps={fps}, batch={batch_size}, papercut={papercut_mode})...")
-    env = dict(
-        os.environ,
-        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
-        TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
-        PYTHONUNBUFFERED="1",
-    )
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(mt_dir),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    tail_lines: list[str] = []
-    pct_re = re.compile(r"(\d{1,3})%\|")
-    last_rep = time.monotonic()
-    if proc.stdout:
-        for line in proc.stdout:
-            clean = line.strip()
-            if clean:
-                tail_lines.append(clean)
-                if len(tail_lines) > 40:
-                    tail_lines.pop(0)
-                m = pct_re.search(clean)
-                if m and (time.monotonic() - last_rep >= 3.0):
-                    report(f"MuseTalk v1.5: {clean[:120]}")
-                    last_rep = time.monotonic()
-    rc = proc.wait()
-    if rc != 0:
-        err_tail = "\n".join(tail_lines[-15:])[-500:]
-        raise RuntimeError(f"MuseTalk inference failed (rc={rc}): {err_tail}")
+        cmd = [
+            sys.executable, "-m", "scripts.inference",
+            "--inference_config", str(cfg_yaml),
+            "--result_dir", str(out_dir),
+            "--unet_model_path", str(mt_dir / "models" / "musetalkV15" / "unet.pth"),
+            "--unet_config", str(mt_dir / "models" / "musetalkV15" / "musetalk.json"),
+            "--version", "v15",
+            "--fps", str(fps),
+            "--batch_size", str(batch_size),
+            "--use_float16",
+        ]
+        if papercut_mode:
+            # Gentle cheek/jaw padding preserves stylized 2D/2.5D papercut face outlines.
+            cmd.extend(["--left_cheek_width", "60", "--right_cheek_width", "60", "--extra_margin", "12"])
 
-    mp4s = sorted(out_dir.rglob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not mp4s:
-        raise RuntimeError("MuseTalk finished without producing an output .mp4 file")
+        report(f"กำลังรัน MuseTalk v1.5 (fps={fps}, batch={batch_size}, papercut={papercut_mode})...")
+        env = dict(
+            os.environ,
+            PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+            TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
+            PYTHONUNBUFFERED="1",
+        )
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(mt_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        tail_lines: list[str] = []
+        pct_re = re.compile(r"(\d{1,3})%\|")
+        last_rep = time.monotonic()
+        if proc.stdout:
+            for line in proc.stdout:
+                clean = line.strip()
+                if clean:
+                    tail_lines.append(clean)
+                    if len(tail_lines) > 40:
+                        tail_lines.pop(0)
+                    m = pct_re.search(clean)
+                    if m and (time.monotonic() - last_rep >= 3.0):
+                        report(f"MuseTalk v1.5: {clean[:120]}")
+                        last_rep = time.monotonic()
+        rc = proc.wait()
+        if rc != 0:
+            err_tail = "\n".join(tail_lines[-15:])[-500:]
+            raise RuntimeError(f"MuseTalk inference failed (rc={rc}): {err_tail}")
+
+        mp4s = sorted(out_dir.rglob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not mp4s:
+            raise RuntimeError("MuseTalk finished without producing an output .mp4 file")
+        raw_synced = mp4s[0]
+
+    if restore_face:
+        from colab_lipsync_pro import restore_faces_codeformer
+
+        raw_synced = restore_faces_codeformer(raw_synced, box / "restored.mp4", report)
 
     final_mp4 = box / "synced.mp4"
     tmp_mp4 = box / f".synced.{uuid.uuid4().hex[:8]}.mp4"
-    # Remux original high-quality audio (e.g. ElevenLabs) onto the lip-synced video stream.
+    # Remux original high-quality audio (e.g. ElevenLabs / VoxCPM2) onto the lip-synced video stream.
     subprocess.run(
         [
             "ffmpeg", "-v", "error", "-y",
-            "-i", str(mp4s[0]), "-i", str(raw_aud),
+            "-i", str(raw_synced), "-i", str(raw_aud),
             "-map", "0:v:0", "-map", "1:a:0",
             "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-b:a", "192k",
             "-shortest", "-movflags", "+faststart", str(tmp_mp4),
@@ -354,6 +369,8 @@ class LipSyncPayload(BaseModel):
     audio_b64: str = Field(min_length=1)
     video_filename: str = "input.mp4"
     audio_filename: str = "speech.wav"
+    engine: str = "musetalk"
+    restore_face: bool = False
     fps: int = 25
     batch_size: int = 8
     bbox_shift: int = 0
@@ -374,14 +391,16 @@ def build_lipsync_router(verify_token: Callable[..., Any], release_gpu_cb: Calla
         box.mkdir(parents=True, exist_ok=True)
         (box / "source.mp4").write_bytes(base64.b64decode(payload.video_b64))
         (box / "source_audio.bin").write_bytes(base64.b64decode(payload.audio_b64))
+        eng = (payload.engine or "musetalk").strip().lower()
         meta = {
-            "id": job_id, "fps": payload.fps, "batch_size": payload.batch_size,
+            "id": job_id, "engine": eng, "restore_face": bool(payload.restore_face),
+            "fps": payload.fps, "batch_size": payload.batch_size,
             "bbox_shift": payload.bbox_shift, "papercut_mode": payload.papercut_mode,
         }
         _write_json(box / "request.json", meta)
-        _write_json(box / "status.json", {"id": job_id, "status": "queued", "phase": "queued", "detail": "รอคิว MuseTalk v1.5"})
+        _write_json(box / "status.json", {"id": job_id, "status": "queued", "phase": "queued", "detail": f"รอคิว {eng}"})
         _Q.put(job_id)
-        return {"id": job_id, "status": "queued", "engine": "musetalk_1.5"}
+        return {"id": job_id, "status": "queued", "engine": eng}
 
     @router.get("/{job_id}", dependencies=[Depends(verify_token)])
     def get_lipsync_status(job_id: str) -> dict[str, Any]:

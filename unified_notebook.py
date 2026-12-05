@@ -280,6 +280,14 @@ except ImportError:
         return {"lipsync_supported": False}
 
 try:
+    from colab_media_routes import build_media_router, media_health_fields
+except ImportError:
+    build_media_router = None
+
+    def media_health_fields() -> dict:
+        return {"bgm_gen_supported": False, "foley_supported": False, "enhance_supported": False}
+
+try:
     from h3_tunnel_routes import build_h3_router, h3_health_fields
 except ImportError:
     build_h3_router = None
@@ -578,6 +586,8 @@ if build_h3_router is not None:
     app.include_router(build_h3_router(verify_token))
 if build_lipsync_router is not None:
     app.include_router(build_lipsync_router(verify_token, _release_gpu_models))
+if build_media_router is not None:
+    app.include_router(build_media_router(verify_token, _release_gpu_models))
 
 
 @app.get("/health")
@@ -588,7 +598,7 @@ def health():
         "indextts2_supported": True, "voxcpm2_supported": True, "stems_supported": True,
         "roformer_supported": True, "whisperx_supported": True,
         "device": dev, "gpu": hw, "auth_required": bool(API_TOKEN),
-        **h3_health_fields(), **lipsync_health_fields(),
+        **h3_health_fields(), **lipsync_health_fields(), **media_health_fields(),
     }
 
 
@@ -1142,7 +1152,7 @@ def build_unified_notebook(
     for name in ("live_recipe.py", "relay.py", "live_worker.py"):
         src = (root / name).read_text(encoding="utf-8-sig")
         setup_parts.append(f"(dwb_dir / {name!r}).write_text({src!r}, encoding='utf-8')\n")
-    for ext_name in ("colab_lipsync_routes.py", "colab_ext_helpers.py"):
+    for ext_name in ("colab_lipsync_routes.py", "colab_lipsync_pro.py", "colab_media_routes.py", "colab_ext_helpers.py"):
         ext_path = root / ext_name
         if ext_path.is_file():
             ext_src = ext_path.read_text(encoding="utf-8-sig")

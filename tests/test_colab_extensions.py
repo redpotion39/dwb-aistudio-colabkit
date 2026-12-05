@@ -27,6 +27,8 @@ class TestColabExtensions(unittest.TestCase):
         self.assertIn("_release_gpu_models", joined)
         self.assertIn("run_roformer_stems", joined)
         self.assertIn("run_indextts2_tts", joined)
+        self.assertIn("run_voxcpm2_tts", joined)
+        self.assertIn("voxcpm2_supported", joined)
         self.assertIn("run_whisperx_asr", joined)
 
     def test_unified_server_code_is_valid_python(self) -> None:

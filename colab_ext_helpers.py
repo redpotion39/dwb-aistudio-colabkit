@@ -16,16 +16,19 @@ import numpy as np
 
 _ROFORMER_SEP: Any = None
 _INDEXTTS_MODEL: Any = None
+_VOXCPM_MODEL: Any = None
 _WHISPERX_MODEL: Any = None
 
 
 def clear_ext_models(keep: str = "") -> None:
     """Release heavy optional Colab GPU models before loading another heavy model on T4."""
-    global _ROFORMER_SEP, _INDEXTTS_MODEL, _WHISPERX_MODEL
+    global _ROFORMER_SEP, _INDEXTTS_MODEL, _VOXCPM_MODEL, _WHISPERX_MODEL
     if keep != "roformer" and _ROFORMER_SEP is not None:
         _ROFORMER_SEP = None
     if keep != "indextts2" and _INDEXTTS_MODEL is not None:
         _INDEXTTS_MODEL = None
+    if keep != "voxcpm2" and _VOXCPM_MODEL is not None:
+        _VOXCPM_MODEL = None
     if keep != "whisperx" and _WHISPERX_MODEL is not None:
         _WHISPERX_MODEL = None
     gc.collect()
@@ -164,6 +167,67 @@ def run_indextts2_tts(
         "word_timings": [],
         "duration_sec": _wav_duration(wav_bytes),
         "provider": "indextts2",
+    }
+
+
+def run_voxcpm2_tts(
+    *,
+    text: str,
+    ref_audio_b64: str | None = None,
+    ref_text: str = "",
+    voxcpm_cfg: float = 2.0,
+    voxcpm_steps: int = 10,
+    voxcpm_instruct: str = "",
+    voxcpm_lora_path: str | None = None,
+    release_gpu_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Lazy-install/load OpenBMB VoxCPM2 (48kHz, Thai+30 langs, Voice Design & Cloning) on Colab GPU."""
+    global _VOXCPM_MODEL
+    import soundfile as sf
+
+    if release_gpu_cb is not None:
+        release_gpu_cb("voxcpm2")
+    if _VOXCPM_MODEL is None:
+        try:
+            from voxcpm import VoxCPM  # type: ignore[import-not-found]
+        except ImportError:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "voxcpm"], check=True)
+            from voxcpm import VoxCPM  # type: ignore[import-not-found]
+        model_id = os.environ.get("VOXCPM_MODEL_ID", "openbmb/VoxCPM2").strip() or "openbmb/VoxCPM2"
+        load_kw: dict[str, Any] = {"load_denoiser": False, "device": "auto"}
+        eff_lora = (voxcpm_lora_path or os.environ.get("VOXCPM_LORA_PATH") or "").strip()
+        if eff_lora:
+            load_kw["lora_weights_path"] = eff_lora
+        _VOXCPM_MODEL = VoxCPM.from_pretrained(model_id, **load_kw)
+
+    with tempfile.TemporaryDirectory(prefix="colab_voxcpm2_") as td:
+        tmp = Path(td)
+        gen_kw: dict[str, Any] = {
+            "text": text,
+            "cfg_value": float(voxcpm_cfg or 2.0),
+            "inference_timesteps": max(4, int(voxcpm_steps or 10)),
+        }
+        if ref_audio_b64:
+            ref_raw, ref_wav = tmp / "ref.bin", tmp / "ref48.wav"
+            ref_raw.write_bytes(base64.b64decode(ref_audio_b64))
+            _to_48k_mono(ref_raw, ref_wav)
+            gen_kw["prompt_wav_path"] = str(ref_wav)
+            if (ref_text or "").strip():
+                gen_kw["prompt_text"] = ref_text.strip()
+        elif (voxcpm_instruct or "").strip():
+            gen_kw["text"] = f"({voxcpm_instruct.strip()}){text}"
+
+        wav_arr = _VOXCPM_MODEL.generate(**gen_kw)
+        sr = int(getattr(getattr(_VOXCPM_MODEL, "tts_model", None), "sample_rate", 48000) or 48000)
+        raw_p, out_48 = tmp / "raw.wav", tmp / "out48.wav"
+        sf.write(str(raw_p), wav_arr, sr)
+        _to_48k_mono(raw_p, out_48)
+        wav_bytes = out_48.read_bytes()
+    return {
+        "audio_wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+        "word_timings": [],
+        "duration_sec": _wav_duration(wav_bytes),
+        "provider": "voxcpm2",
     }
 
 

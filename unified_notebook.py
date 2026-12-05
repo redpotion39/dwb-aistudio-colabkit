@@ -254,12 +254,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 try:
-    from colab_ext_helpers import clear_ext_models, run_indextts2_tts, run_roformer_stems, run_whisperx_asr
+    from colab_ext_helpers import clear_ext_models, run_indextts2_tts, run_roformer_stems, run_voxcpm2_tts, run_whisperx_asr
 except ImportError:
     def clear_ext_models(keep: str = "") -> None:
         return None
 
     def run_indextts2_tts(**_kw):
+        raise HTTPException(status_code=501, detail="colab_ext_helpers not installed")
+
+    def run_voxcpm2_tts(**_kw):
         raise HTTPException(status_code=501, detail="colab_ext_helpers not installed")
 
     def run_roformer_stems(*_a, **_kw):
@@ -281,18 +284,13 @@ from h3_tunnel_routes import build_h3_router, h3_health_fields
 API_TOKEN = os.environ.get("BDUB_API_TOKEN", "").strip()
 REF_DIR = Path("/tmp/bdub_refs")
 REF_DIR.mkdir(parents=True, exist_ok=True)
-_TTS_MODELS, _ASR_MODEL, _QWEN3_MODELS, _STEM_SESSION, _STEM_CFG = {}, None, {}, None, None
-_QWEN3_LANGS = {"Auto": "", "English": "en", "Chinese": "zh", "Japanese": "ja", "Korean": "ko", "German": "de", "French": "fr", "Russian": "ru", "Portuguese": "pt", "Spanish": "es", "Italian": "it"}
+_ASR_MODEL, _STEM_SESSION, _STEM_CFG = None, None, None
 
 
 def _release_gpu_models(keep: str = "") -> None:
-    """Evict competing GPU models before loading heavy T4 workloads (MuseTalk/IndexTTS-2/RoFormer/WhisperX)."""
+    """Evict competing GPU models before loading heavy T4 workloads (MuseTalk/VoxCPM2/IndexTTS-2/RoFormer/WhisperX)."""
     global _ASR_MODEL, _STEM_SESSION
     import gc
-    if keep != "f5":
-        _TTS_MODELS.clear()
-    if keep != "qwen3":
-        _QWEN3_MODELS.clear()
     if keep != "asr":
         _ASR_MODEL = None
     if keep != "mdx":
@@ -307,21 +305,6 @@ def _release_gpu_models(keep: str = "") -> None:
         pass
 
 
-def get_qwen3(mode: str = "custom"):
-    key = "clone" if mode == "clone" else "custom"
-    if key not in _QWEN3_MODELS:
-        import torch
-        from qwen_tts import Qwen3TTSModel
-        has_cuda = torch.cuda.is_available()
-        dev = "cuda:0" if has_cuda else "cpu"
-        dtype = torch.float16 if has_cuda else torch.float32
-        if has_cuda and torch.cuda.is_bf16_supported() and torch.cuda.get_device_capability(0)[0] >= 8:
-            dtype = torch.bfloat16
-        repo = "Qwen/Qwen3-TTS-12Hz-1.7B-Base" if key == "clone" else "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
-        _QWEN3_MODELS[key] = Qwen3TTSModel.from_pretrained(repo, device_map=dev, dtype=dtype)
-    return _QWEN3_MODELS[key]
-
-
 def detect_hardware():
     try:
         out = subprocess.check_output(
@@ -334,14 +317,6 @@ def detect_hardware():
     except Exception:
         pass
     return "cpu", "CPU (test mode)"
-
-
-def get_tts(version: str = "v1"):
-    ver = version if version in ("v1", "v2") else "v1"
-    if ver not in _TTS_MODELS:
-        from f5_tts_th.tts import TTS
-        _TTS_MODELS[ver] = TTS(model=ver)
-    return _TTS_MODELS[ver]
 
 
 def _preload_nvidia_cu12_libs():
@@ -565,14 +540,15 @@ class TTSBody(BaseModel):
     cfg: float = 2.0
     align_words: bool = True
     edge_voice: str | None = None
-    engine: str = "f5"
-    qwen_speaker: str = "Vivian"
-    qwen_language: str = "Auto"
-    qwen_instruct: str = ""
+    engine: str = "voxcpm2"
     emo_audio_b64: str | None = None
     emo_vector: list[float] | None = None
     emo_text: str = ""
     target_duration_sec: float | None = None
+    voxcpm_cfg: float | None = None
+    voxcpm_steps: int | None = None
+    voxcpm_instruct: str = ""
+    voxcpm_lora_path: str | None = None
 
 
 class ASRBody(BaseModel):
@@ -601,8 +577,8 @@ if build_lipsync_router is not None:
 def health():
     dev, hw = detect_hardware()
     return {
-        "status": "ok", "tts_provider": "f5_tts_th", "asr_provider": "faster_whisper",
-        "qwen3_supported": True, "indextts2_supported": True, "stems_supported": True,
+        "status": "ok", "tts_provider": "voxcpm2", "asr_provider": "faster_whisper",
+        "indextts2_supported": True, "voxcpm2_supported": True, "stems_supported": True,
         "roformer_supported": True, "whisperx_supported": True,
         "device": dev, "gpu": hw, "auth_required": bool(API_TOKEN),
         **h3_health_fields(), **lipsync_health_fields(),
@@ -611,7 +587,7 @@ def health():
 
 @app.post("/v1/tts", dependencies=[Depends(verify_token)])
 def tts_endpoint(body: TTSBody):
-    eng = (body.engine or "f5").strip().lower()
+    eng = (body.engine or "voxcpm2").strip().lower()
     if eng == "indextts2":
         return run_indextts2_tts(
             text=body.text,
@@ -622,70 +598,16 @@ def tts_endpoint(body: TTSBody):
             target_duration_sec=body.target_duration_sec,
             release_gpu_cb=_release_gpu_models,
         )
-    if eng == "qwen3":
-        q_lang = body.qwen_language or "Auto"
-        with tempfile.TemporaryDirectory() as td:
-            if body.ref_audio_b64:
-                raw_r, ref_48 = Path(td) / "qref.bin", Path(td) / "qref48.wav"
-                raw_r.write_bytes(base64.b64decode(body.ref_audio_b64))
-                to_48k_mono_wav(raw_r, ref_48)
-                rt = (body.ref_text or "").strip()
-                wavs, qsr = get_qwen3("clone").generate_voice_clone(text=body.text, language=q_lang, ref_audio=str(ref_48), ref_text=rt or None, x_vector_only_mode=not bool(rt))
-            else:
-                wavs, qsr = get_qwen3("custom").generate_custom_voice(
-                    text=body.text, language=q_lang, speaker=body.qwen_speaker or "Vivian",
-                    instruct=(body.qwen_instruct or "").strip() or None,
-                )
-            raw_q, out_48k = Path(td) / "qwen3.wav", Path(td) / "out48.wav"
-            sf.write(str(raw_q), wavs[0], int(qsr))
-            to_48k_mono_wav(raw_q, out_48k)
-            wav_bytes = out_48k.read_bytes()
-        word_timings = []
-        if body.align_words:
-            try:
-                with tempfile.TemporaryDirectory() as td:
-                    p = Path(td) / "align.wav"
-                    p.write_bytes(wav_bytes)
-                    segs, _ = _transcribe_safe(_decode_16k_mono_f32(p), language=_QWEN3_LANGS.get(q_lang) or None, beam_size=5, word_timestamps=True, vad_filter=True)
-                    for seg in segs:
-                        for w in getattr(seg, "words", None) or []:
-                            txt = (w.word or "").strip()
-                            if txt:
-                                word_timings.append({"text": txt, "start": round(float(w.start), 3), "end": round(max(float(w.start) + 0.02, float(w.end)), 3)})
-            except Exception as exc:
-                print(f"[warn] qwen3 align_words skipped: {exc}", flush=True)
-        return {"audio_wav_b64": base64.b64encode(wav_bytes).decode("ascii"), "word_timings": word_timings, "duration_sec": wav_duration(wav_bytes), "provider": "qwen3_tts"}
-
-    if not body.ref_audio_b64:
-        raise HTTPException(status_code=400, detail="F5-TTS-TH requires ref_audio_b64")
-    ref_bytes = base64.b64decode(body.ref_audio_b64)
-    ref_wav = REF_DIR / f"{hashlib.sha256(ref_bytes).hexdigest()}.wav"
-    if not ref_wav.exists():
-        with tempfile.TemporaryDirectory() as td:
-            raw_ref = Path(td) / "ref.bin"
-            raw_ref.write_bytes(ref_bytes)
-            to_48k_mono_wav(raw_ref, ref_wav)
-    wav_arr = get_tts(body.model_version).infer(ref_audio=str(ref_wav), ref_text=body.ref_text, gen_text=body.text, step=body.step, cfg=body.cfg, speed=body.speed)
-    with tempfile.TemporaryDirectory() as td:
-        raw_24k, out_48k = Path(td) / "out24.wav", Path(td) / "out48.wav"
-        sf.write(str(raw_24k), wav_arr, 24000)
-        to_48k_mono_wav(raw_24k, out_48k)
-        wav_bytes = out_48k.read_bytes()
-    word_timings = []
-    if body.align_words:
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                p = Path(td) / "align.wav"
-                p.write_bytes(wav_bytes)
-                segs, _ = _transcribe_safe(_decode_16k_mono_f32(p), language="th", beam_size=5, word_timestamps=True, vad_filter=True)
-                for seg in segs:
-                    for w in getattr(seg, "words", None) or []:
-                        txt = (w.word or "").strip()
-                        if txt:
-                            word_timings.append({"text": txt, "start": round(float(w.start), 3), "end": round(max(float(w.start) + 0.02, float(w.end)), 3)})
-        except Exception as exc:
-            print(f"[warn] f5 align_words skipped: {exc}", flush=True)
-    return {"audio_wav_b64": base64.b64encode(wav_bytes).decode("ascii"), "word_timings": word_timings, "duration_sec": wav_duration(wav_bytes), "provider": "f5_tts_th"}
+    return run_voxcpm2_tts(
+        text=body.text,
+        ref_audio_b64=body.ref_audio_b64,
+        ref_text=body.ref_text,
+        voxcpm_cfg=body.voxcpm_cfg if body.voxcpm_cfg is not None else body.cfg,
+        voxcpm_steps=body.voxcpm_steps if body.voxcpm_steps is not None else 10,
+        voxcpm_instruct=body.voxcpm_instruct,
+        voxcpm_lora_path=body.voxcpm_lora_path,
+        release_gpu_cb=_release_gpu_models,
+    )
 
 
 @app.post("/v1/asr", dependencies=[Depends(verify_token)])
@@ -1193,20 +1115,18 @@ def build_unified_notebook(h3_root: str | Path, title: str = "bdub-h3-unified-co
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    "# Unified Colab Worker: H3 Video + bdub Thai TTS/ASR (1 URL + 1 API_TOKEN)\n\n",
-                    "รันเซสชันเดียวเชื่อมได้ทั้ง **bdub Studio (4198)** และ **H3 Video Board (4197)** ผ่าน Cloudflare Tunnel + `API_TOKEN`\n",
-                    "- **T4 GPU:** รัน `F5-TTS-TH` + `faster-whisper` และ H3 พรีวิว 4–5 วินาที\n",
+                    "# Unified Colab Worker: VoxCPM2 + MuseTalk v1.5 + BS-RoFormer + WhisperX + H3 Video\n\n",
+                    "รันเซสชันเดียวเชื่อมได้ทั้ง **BStudio Hub (8787)**, **bdub Studio (4198)** และ **H3 Video Board (4197)** ผ่าน Tunnel + `API_TOKEN`\n",
+                    "- **T4 GPU (15 GB):** รัน `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning), `MuseTalk v1.5` Lip-Sync, `BS-RoFormer` แยกเสียง, `WhisperX`/`faster-whisper` พร้อมระบบสลับ VRAM อัตโนมัติ\n",
                     "- **L4 GPU:** รันครบทุกอย่างรวม H3 เต็มความละเอียด + RelayVSR 2×\n",
-                    "- (ComfyUI + โมเดล H3 จะติดตั้งอัตโนมัติเฉพาะเมื่อมีการส่งเทควิดีโอ H3 ครั้งแรก)",
+                    "- (MuseTalk v1.5, IndexTTS-2 และ ComfyUI H3 จะติดตั้งอัตโนมัติเฉพาะเมื่อมีการเรียกใช้งานครั้งแรก)",
                 ],
             },
             cell(
                 '!nvidia-smi || echo "No GPU detected - running in CPU test mode (bdub only)"\n'
                 "!apt-get -qq install -y sox libsox-fmt-all >/dev/null 2>&1 || true\n"
-                "!pip install --no-deps f5-tts-th\n"
-                '!pip install --prefer-binary cached_path jieba pydub pypinyin torchdiffeq vocos "x_transformers>=1.31.14" pythainlp python-crfsuite ssg faster-whisper soundfile fastapi uvicorn pyngrok nvidia-cublas-cu12 nvidia-cudnn-cu12\n'
+                "!pip install -q --prefer-binary voxcpm audio-separator faster-whisper soundfile fastapi uvicorn pyngrok pythainlp nvidia-cublas-cu12 nvidia-cudnn-cu12\n"
                 "!pip install -q --prefer-binary onnxruntime-gpu || pip install -q --prefer-binary onnxruntime\n"
-                "!pip install -q --prefer-binary qwen-tts\n"
                 "!curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64\n"
                 "!chmod +x /usr/local/bin/cloudflared\n"
                 "!ffmpeg -version | head -n 2\n"

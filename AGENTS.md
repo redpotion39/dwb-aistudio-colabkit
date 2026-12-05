@@ -1,6 +1,6 @@
 # การทำงานร่วมกับผู้ใช้บนเว็บกระดาน
 
-> **Workspace Rules:** อ่านและปฏิบัติตาม `../AGENTS.md` (`D:\Vproject\AGENTS.md`) ควบคู่กันด้วย: `h3Colab` (`:4197`) ดูแล Storyboard, H3 GPU Queue และเป็น Single Source ของ Unified Notebook (`unified_notebook.py`); ใช้ `dwb.save_json`/`dwb.read_json` สำหรับ JSON I/O; ห้ามสร้างระบบ TTS หรือ Audio Mixing ซ้ำ (ส่งต่อไป `bdub` `:4198` และ `bstudio` `:8787/hub`)
+> **Workspace Rules:** อ่านและปฏิบัติตาม `../AGENTS.md` (`D:\Vproject\AGENTS.md`) ควบคู่กันด้วย: `h3Colab` (`:4197`) ดูแล Storyboard, H3 GPU Queue และเป็น Single Source ของ Colab Worker Notebooks (`unified_notebook.py` — รองรับทั้ง `build_unified_notebook` L4 All-in-One และ `build_dub_only_notebook` T4 Voice-Only พร้อมโมดูล `colab_lipsync_routes.py`, `colab_lipsync_pro.py`, `colab_media_routes.py`, `colab_ext_helpers.py`); ใช้ `dwb.save_json`/`dwb.read_json` สำหรับ JSON I/O; ห้ามสร้างระบบ TTS หรือ Audio Mixing แบบ local ซ้ำ (ส่งต่อไป `bdub` `:4198` และ `bstudio` `:8787/hub`)
 
 ก่อนสร้างหรือแก้ prompt วิดีโอ ให้อ่าน [วิธีเขียน MiniMax H3](H3_PROMPT_TH.md) แล้วเปิดดู First Frame จริงของช็อต หลังบันทึกให้รัน `python dwb.py check-h3 <project>` และอ่าน raw จากกระดานเพื่อตรวจผู้พูดกับภาพ
 

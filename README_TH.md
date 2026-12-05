@@ -46,3 +46,8 @@ Notebook ตรวจ GPU ที่ Colab จัดให้จริง บน 
 เมื่อรับคลิปครบแล้ว ปิด Colab และเปิด **รวมคลิป** บนกระดานเพื่อตรวจลำดับ หน้าต่างจะแสดงสถานะ FFmpeg ของเครื่องที่เปิดกระดาน ถ้าพร้อมใช้ ให้กด **สร้างคลิปรวม** ถ้ายังขาด ให้กด **ติดตั้ง FFmpeg และรวมคลิป** บน Windows x64 โปรแกรมจะดาวน์โหลด FFmpeg และ ffprobe ประมาณ 119 MB ตรวจ SHA-256 แล้วติดตั้งใน `%LOCALAPPDATA%\DWBColabKit\tools` ของผู้ใช้ปัจจุบัน เมื่อเปิดหน้าต่างค้างไว้ โปรแกรมจะรวมคลิปต่อให้ทันที หากยังรอเทคอยู่ สามารถกด **ติดตั้ง FFmpeg** ล่วงหน้าได้
 
 คลิปรวมใช้เทคที่เลือกไว้ในแต่ละช็อต หรือเทคล่าสุดที่เสร็จถ้ายังไม่ได้เลือก เก็บเทคเดี่ยวใน `renders/` และคลิปรวมใน `renders/cuts/` ภายในโปรเจกต์ เทคที่รูปแบบตรงกันจะต่อโดยคงภาพและเสียงต้นฉบับไว้ ถ้ารูปแบบต่างกัน ระบบจัดภาพลงกรอบขนาดเดียวกับเทคแรกก่อนต่อ
+
+## Unified Colab Worker (`unified_notebook.py`)
+นอกจาก H3 Board แล้ว `h3Colab` ยังเป็นต้นทางของ Colab Worker Notebook 2 รุ่นที่ส่งออกไปยัง `D:\Vproject\bdub\notebooks\` (รองรับ `ngrok` ผ่าน Colab Secrets `NGROK_AUTHTOKEN` อัตโนมัติ พร้อมระบบสลับ GPU VRAM):
+- **Voice-Only (`build_dub_only_notebook` · T4):** `bdub_voxcpm2_voice_only.ipynb` — เปิดไวสำหรับ **VoxCPM2 (48kHz ไทย + 30 ภาษา)** + `faster-whisper`
+- **All-in-One (`build_unified_notebook` · L4 24GB default):** `voxcpm2_all_in_one_colab.ipynb` — ครบทั้ง **VoxCPM2**, **IndexTTS-2**, **WhisperX**, **BS-RoFormer**, **MuseTalk v1.5** (`face-alignment` Python 3.13 + สตรีม `%` สด), **LatentSync v1.6**, **CodeFormer**, **ACE-Step 1.5** (BGM), **MMAudio** (Foley SFX), **Resemble Enhance**, และ **MiniMax H3 / RelayVSR 2×**

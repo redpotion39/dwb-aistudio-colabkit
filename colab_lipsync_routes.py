@@ -1,0 +1,280 @@
+"""Colab FastAPI routes for MuseTalk v1.5 visual lip-sync (T4 15GB safe, lazy-installed)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+LIPSYNC_JOBS_DIR = Path("/tmp/musetalk_jobs")
+LIPSYNC_JOBS_DIR.mkdir(parents=True, exist_ok=True)
+MUSETALK_DIR = Path(os.environ.get("MUSETALK_DIR", "/content/MuseTalk"))
+HEX32 = re.compile(r"^[a-f0-9]{32}$")
+
+_Q: queue.Queue[str] = queue.Queue()
+_LOCK = threading.Lock()
+_WORKER_STARTED = False
+_CURRENT: dict[str, Any] = {"job": None, "phase": "ready", "detail": ""}
+_RELEASE_GPU_CB: Callable[[str], None] | None = None
+
+
+def _write_json(path: Path, data: dict[str, Any]) -> None:
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for blk in iter(lambda: fh.read(4 * 1024 * 1024), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def lipsync_health_fields() -> dict[str, Any]:
+    """Return MuseTalk lip-sync status fields merged into /health."""
+    with _LOCK:
+        cur = dict(_CURRENT)
+    return {
+        "lipsync_supported": True,
+        "lipsync_engine": "musetalk_1.5",
+        "lipsync_installed": (MUSETALK_DIR / "scripts" / "inference.py").is_file(),
+        "lipsync_phase": cur["phase"],
+        "lipsync_job": cur["job"],
+        "lipsync_detail": cur["detail"],
+    }
+
+
+def _ensure_musetalk_installed(report: Callable[[str], None]) -> Path:
+    """Lazy-clone and download MuseTalk v1.5 weights into /content/MuseTalk on first use."""
+    inf_script = MUSETALK_DIR / "scripts" / "inference.py"
+    if not inf_script.is_file():
+        report("กำลังติดตั้ง MuseTalk v1.5 (ครั้งแรกครั้งเดียว)...")
+        MUSETALK_DIR.parent.mkdir(parents=True, exist_ok=True)
+        if not MUSETALK_DIR.exists():
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "https://github.com/TMElyralab/MuseTalk.git", str(MUSETALK_DIR)],
+                check=True,
+            )
+        req = MUSETALK_DIR / "requirements.txt"
+        if req.is_file():
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(req)], check=False)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "openmim", "huggingface_hub"], check=False)
+        subprocess.run(["mim", "install", "mmengine", "mmcv==2.0.1", "mmdet==3.1.0", "mmpose==1.1.0"], check=False)
+
+    models_dir = MUSETALK_DIR / "models"
+    v15_unet = models_dir / "musetalkV15" / "unet.pth"
+    if not v15_unet.is_file():
+        report("กำลังดาวน์โหลดน้ำหนักโมเดล MuseTalk v1.5...")
+        dl_sh = MUSETALK_DIR / "download_weights.sh"
+        if dl_sh.is_file():
+            subprocess.run(["bash", str(dl_sh)], cwd=str(MUSETALK_DIR), check=True)
+        else:
+            from huggingface_hub import snapshot_download
+
+            snapshot_download(repo_id="TMElyralab/MuseTalk", local_dir=str(models_dir))
+    return MUSETALK_DIR
+
+
+def _normalize_inputs(box: Path, raw_vid: Path, raw_aud: Path, fps: int) -> tuple[Path, Path]:
+    """Normalize input video (constant fps, yuv420p) and audio (16kHz mono WAV + 48kHz master)."""
+    norm_vid = box / "input_norm.mp4"
+    aud_16k = box / "audio_16k.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y", "-i", str(raw_vid),
+            "-r", str(max(12, min(60, int(fps)))),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-an", str(norm_vid),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(raw_aud), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(aud_16k)],
+        check=True,
+    )
+    return norm_vid, aud_16k
+
+
+def _run_musetalk_job(job: dict[str, Any], box: Path, report: Callable[[str], None]) -> Path:
+    """Execute MuseTalk v1.5 inference in a subprocess and return output MP4 path."""
+    if _RELEASE_GPU_CB is not None:
+        _RELEASE_GPU_CB("musetalk")
+    mt_dir = _ensure_musetalk_installed(report)
+    fps = int(job.get("fps") or 25)
+    batch_size = max(1, min(16, int(job.get("batch_size") or 8)))
+    bbox_shift = int(job.get("bbox_shift") or 0)
+    papercut_mode = bool(job.get("papercut_mode", False))
+
+    raw_vid = box / "source.mp4"
+    raw_aud = box / "source_audio.bin"
+    norm_vid, aud_16k = _normalize_inputs(box, raw_vid, raw_aud, fps=fps)
+
+    out_dir = box / "musetalk_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg_yaml = box / "inference_config.yaml"
+    cfg_lines = [
+        "task_0:",
+        f'  video_path: "{norm_vid}"',
+        f'  audio_path: "{aud_16k}"',
+        f"  bbox_shift: {bbox_shift}",
+    ]
+    cfg_yaml.write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+
+    cmd = [
+        sys.executable, "-m", "scripts.inference",
+        "--inference_config", str(cfg_yaml),
+        "--result_dir", str(out_dir),
+        "--unet_model_path", str(mt_dir / "models" / "musetalkV15" / "unet.pth"),
+        "--unet_config", str(mt_dir / "models" / "musetalkV15" / "musetalk.json"),
+        "--version", "v15",
+        "--fps", str(fps),
+        "--batch_size", str(batch_size),
+        "--use_float16",
+    ]
+    if papercut_mode:
+        # Gentle cheek/jaw padding preserves stylized 2D/2.5D papercut face outlines.
+        cmd.extend(["--left_cheek_width", "60", "--right_cheek_width", "60", "--extra_margin", "12"])
+
+    report(f"กำลังรัน MuseTalk v1.5 (fps={fps}, batch={batch_size}, papercut={papercut_mode})...")
+    env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
+    proc = subprocess.run(cmd, cwd=str(mt_dir), env=env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "")[-500:]
+        raise RuntimeError(f"MuseTalk inference failed (rc={proc.returncode}): {err_tail}")
+
+    mp4s = sorted(out_dir.rglob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not mp4s:
+        raise RuntimeError("MuseTalk finished without producing an output .mp4 file")
+
+    final_mp4 = box / "synced.mp4"
+    tmp_mp4 = box / f".synced.{uuid.uuid4().hex[:8]}.mp4"
+    # Remux original high-quality audio (e.g. ElevenLabs) onto the lip-synced video stream.
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-i", str(mp4s[0]), "-i", str(raw_aud),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-b:a", "192k",
+            "-shortest", "-movflags", "+faststart", str(tmp_mp4),
+        ],
+        check=True,
+    )
+    tmp_mp4.replace(final_mp4)
+    return final_mp4
+
+
+def _worker_loop() -> None:
+    while True:
+        job_id = _Q.get()
+        box = LIPSYNC_JOBS_DIR / job_id
+        st_path = box / "status.json"
+        try:
+            job = json.loads((box / "request.json").read_text(encoding="utf-8"))
+            started = time.time()
+
+            def report(msg: str) -> None:
+                _write_json(st_path, {"id": job_id, "status": "running", "phase": "running", "started_at": started, "detail": msg})
+                with _LOCK:
+                    _CURRENT.update(job=job_id, phase="running", detail=msg)
+                print(f"[musetalk] {msg}", flush=True)
+
+            out_mp4 = _run_musetalk_job(job, box, report)
+            elapsed = round(time.time() - started, 2)
+            _write_json(
+                st_path,
+                {
+                    "id": job_id, "status": "done", "phase": "done", "engine": "musetalk_1.5",
+                    "started_at": started, "elapsed_sec": elapsed,
+                    "bytes": out_mp4.stat().st_size, "sha256": _sha256_file(out_mp4), "detail": "เสร็จแล้ว",
+                },
+            )
+        except Exception as exc:
+            _write_json(
+                st_path,
+                {"id": job_id, "status": "failed", "phase": "failed", "error": str(exc)[:400], "detail": str(exc)[:180]},
+            )
+        finally:
+            with _LOCK:
+                _CURRENT.update(job=None, phase="ready", detail="")
+            _Q.task_done()
+
+
+def _ensure_worker() -> None:
+    global _WORKER_STARTED
+    with _LOCK:
+        if not _WORKER_STARTED:
+            threading.Thread(target=_worker_loop, daemon=True).start()
+            _WORKER_STARTED = True
+
+
+class LipSyncPayload(BaseModel):
+    """JSON payload for POST /v1/lipsync."""
+
+    video_b64: str = Field(min_length=1)
+    audio_b64: str = Field(min_length=1)
+    video_filename: str = "input.mp4"
+    audio_filename: str = "speech.wav"
+    fps: int = 25
+    batch_size: int = 8
+    bbox_shift: int = 0
+    papercut_mode: bool = False
+
+
+def build_lipsync_router(verify_token: Callable[..., Any], release_gpu_cb: Callable[[str], None] | None = None) -> APIRouter:
+    """Create FastAPI router exposing /v1/lipsync endpoints protected by verify_token."""
+    global _RELEASE_GPU_CB
+    _RELEASE_GPU_CB = release_gpu_cb
+    router = APIRouter(prefix="/v1/lipsync", tags=["lipsync"])
+
+    @router.post("", dependencies=[Depends(verify_token)])
+    def submit_lipsync(payload: LipSyncPayload) -> dict[str, Any]:
+        _ensure_worker()
+        job_id = uuid.uuid4().hex
+        box = LIPSYNC_JOBS_DIR / job_id
+        box.mkdir(parents=True, exist_ok=True)
+        (box / "source.mp4").write_bytes(base64.b64decode(payload.video_b64))
+        (box / "source_audio.bin").write_bytes(base64.b64decode(payload.audio_b64))
+        meta = {
+            "id": job_id, "fps": payload.fps, "batch_size": payload.batch_size,
+            "bbox_shift": payload.bbox_shift, "papercut_mode": payload.papercut_mode,
+        }
+        _write_json(box / "request.json", meta)
+        _write_json(box / "status.json", {"id": job_id, "status": "queued", "phase": "queued", "detail": "รอคิว MuseTalk v1.5"})
+        _Q.put(job_id)
+        return {"id": job_id, "status": "queued", "engine": "musetalk_1.5"}
+
+    @router.get("/{job_id}", dependencies=[Depends(verify_token)])
+    def get_lipsync_status(job_id: str) -> dict[str, Any]:
+        if not HEX32.fullmatch(job_id):
+            raise HTTPException(status_code=400, detail="Invalid job_id")
+        st_path = LIPSYNC_JOBS_DIR / job_id / "status.json"
+        if not st_path.is_file():
+            raise HTTPException(status_code=404, detail="Lip-sync job not found")
+        return json.loads(st_path.read_text(encoding="utf-8"))
+
+    @router.get("/{job_id}/video", dependencies=[Depends(verify_token)])
+    def download_lipsync_video(job_id: str) -> FileResponse:
+        if not HEX32.fullmatch(job_id):
+            raise HTTPException(status_code=400, detail="Invalid job_id")
+        out_mp4 = LIPSYNC_JOBS_DIR / job_id / "synced.mp4"
+        if not out_mp4.is_file():
+            raise HTTPException(status_code=404, detail="Lip-synced video not ready")
+        return FileResponse(str(out_mp4), media_type="video/mp4", filename=f"lipsync_{job_id[:8]}.mp4")
+
+    return router

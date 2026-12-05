@@ -253,6 +253,29 @@ import soundfile as sf
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
+try:
+    from colab_ext_helpers import clear_ext_models, run_indextts2_tts, run_roformer_stems, run_whisperx_asr
+except ImportError:
+    def clear_ext_models(keep: str = "") -> None:
+        return None
+
+    def run_indextts2_tts(**_kw):
+        raise HTTPException(status_code=501, detail="colab_ext_helpers not installed")
+
+    def run_roformer_stems(*_a, **_kw):
+        raise RuntimeError("colab_ext_helpers not installed")
+
+    def run_whisperx_asr(*_a, **_kw):
+        raise RuntimeError("colab_ext_helpers not installed")
+
+try:
+    from colab_lipsync_routes import build_lipsync_router, lipsync_health_fields
+except ImportError:
+    build_lipsync_router = None
+
+    def lipsync_health_fields() -> dict:
+        return {"lipsync_supported": False}
+
 from h3_tunnel_routes import build_h3_router, h3_health_fields
 
 API_TOKEN = os.environ.get("BDUB_API_TOKEN", "").strip()
@@ -260,6 +283,28 @@ REF_DIR = Path("/tmp/bdub_refs")
 REF_DIR.mkdir(parents=True, exist_ok=True)
 _TTS_MODELS, _ASR_MODEL, _QWEN3_MODELS, _STEM_SESSION, _STEM_CFG = {}, None, {}, None, None
 _QWEN3_LANGS = {"Auto": "", "English": "en", "Chinese": "zh", "Japanese": "ja", "Korean": "ko", "German": "de", "French": "fr", "Russian": "ru", "Portuguese": "pt", "Spanish": "es", "Italian": "it"}
+
+
+def _release_gpu_models(keep: str = "") -> None:
+    """Evict competing GPU models before loading heavy T4 workloads (MuseTalk/IndexTTS-2/RoFormer/WhisperX)."""
+    global _ASR_MODEL, _STEM_SESSION
+    import gc
+    if keep != "f5":
+        _TTS_MODELS.clear()
+    if keep != "qwen3":
+        _QWEN3_MODELS.clear()
+    if keep != "asr":
+        _ASR_MODEL = None
+    if keep != "mdx":
+        _STEM_SESSION = None
+    clear_ext_models(keep=keep)
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def get_qwen3(mode: str = "custom"):
@@ -524,6 +569,10 @@ class TTSBody(BaseModel):
     qwen_speaker: str = "Vivian"
     qwen_language: str = "Auto"
     qwen_instruct: str = ""
+    emo_audio_b64: str | None = None
+    emo_vector: list[float] | None = None
+    emo_text: str = ""
+    target_duration_sec: float | None = None
 
 
 class ASRBody(BaseModel):
@@ -531,15 +580,21 @@ class ASRBody(BaseModel):
     filename: str = "audio.wav"
     language: str = "th"
     expected_text: str | None = None
+    diarize: bool = False
+    min_speakers: int | None = None
+    max_speakers: int | None = None
 
 
 class StemsBody(BaseModel):
     audio_b64: str = Field(min_length=1)
     filename: str = "mix.wav"
+    engine: str = "auto"
 
 
 app = FastAPI(title="bdub + H3 Unified Colab Worker")
 app.include_router(build_h3_router(verify_token))
+if build_lipsync_router is not None:
+    app.include_router(build_lipsync_router(verify_token, _release_gpu_models))
 
 
 @app.get("/health")
@@ -547,13 +602,27 @@ def health():
     dev, hw = detect_hardware()
     return {
         "status": "ok", "tts_provider": "f5_tts_th", "asr_provider": "faster_whisper",
-        "qwen3_supported": True, "stems_supported": True, "device": dev, "gpu": hw, "auth_required": bool(API_TOKEN), **h3_health_fields(),
+        "qwen3_supported": True, "indextts2_supported": True, "stems_supported": True,
+        "roformer_supported": True, "whisperx_supported": True,
+        "device": dev, "gpu": hw, "auth_required": bool(API_TOKEN),
+        **h3_health_fields(), **lipsync_health_fields(),
     }
 
 
 @app.post("/v1/tts", dependencies=[Depends(verify_token)])
 def tts_endpoint(body: TTSBody):
-    if (body.engine or "f5").strip().lower() == "qwen3":
+    eng = (body.engine or "f5").strip().lower()
+    if eng == "indextts2":
+        return run_indextts2_tts(
+            text=body.text,
+            ref_audio_b64=body.ref_audio_b64,
+            emo_audio_b64=body.emo_audio_b64,
+            emo_vector=body.emo_vector,
+            emo_text=body.emo_text,
+            target_duration_sec=body.target_duration_sec,
+            release_gpu_cb=_release_gpu_models,
+        )
+    if eng == "qwen3":
         q_lang = body.qwen_language or "Auto"
         with tempfile.TemporaryDirectory() as td:
             if body.ref_audio_b64:
@@ -622,6 +691,22 @@ def tts_endpoint(body: TTSBody):
 @app.post("/v1/asr", dependencies=[Depends(verify_token)])
 def asr_endpoint(body: ASRBody):
     audio_bytes = base64.b64decode(body.audio_b64)
+    if body.diarize:
+        try:
+            wx = run_whisperx_asr(
+                audio_bytes,
+                filename=body.filename,
+                language=body.language,
+                diarize=True,
+                min_speakers=body.min_speakers,
+                max_speakers=body.max_speakers,
+                release_gpu_cb=_release_gpu_models,
+            )
+            cer = compute_cer(body.expected_text, wx["text"]) if body.expected_text is not None else None
+            decision = None if cer is None else ("keep_native" if wx["text"] and cer <= 0.18 else "dub_recommended")
+            return {**wx, "cer": cer, "decision": decision}
+        except Exception as exc:
+            print(f"[warn] whisperx fallback to faster-whisper: {exc}", flush=True)
     suffix = Path(body.filename).suffix or ".wav"
     with tempfile.TemporaryDirectory() as td:
         inp = Path(td) / f"in{suffix}"
@@ -645,7 +730,16 @@ def asr_endpoint(body: ASRBody):
 
 @app.post("/v1/stems", dependencies=[Depends(verify_token)])
 def stems_endpoint(body: StemsBody):
-    return _run_mdx_stems(base64.b64decode(body.audio_b64), body.filename)
+    raw_bytes = base64.b64decode(body.audio_b64)
+    eng = (body.engine or "auto").strip().lower()
+    if eng in ("auto", "roformer"):
+        try:
+            return run_roformer_stems(raw_bytes, body.filename, release_gpu_cb=_release_gpu_models)
+        except Exception as exc:
+            if eng == "roformer":
+                raise HTTPException(status_code=500, detail=f"BS-RoFormer failed: {exc}") from exc
+            print(f"[warn] roformer fallback to mdx: {exc}", flush=True)
+    return _run_mdx_stems(raw_bytes, body.filename)
 '''
 
 TUNNEL_LAUNCHER_CODE = r'''import json
@@ -1071,6 +1165,11 @@ def build_unified_notebook(h3_root: str | Path, title: str = "bdub-h3-unified-co
     for name in ("live_recipe.py", "relay.py", "live_worker.py"):
         src = (root / name).read_text(encoding="utf-8-sig")
         setup_parts.append(f"(dwb_dir / {name!r}).write_text({src!r}, encoding='utf-8')\n")
+    for ext_name in ("colab_lipsync_routes.py", "colab_ext_helpers.py"):
+        ext_path = root / ext_name
+        if ext_path.is_file():
+            ext_src = ext_path.read_text(encoding="utf-8-sig")
+            setup_parts.append(f"Path('/content/{ext_name}').write_text({ext_src!r}, encoding='utf-8')\n")
     setup_parts.append(f"H3_ROUTES = r'''{H3_ROUTES_CODE}'''\n")
     setup_parts.append("Path('/content/h3_tunnel_routes.py').write_text(H3_ROUTES, encoding='utf-8')\n")
     setup_parts.append(f"SERVER_CODE = r'''{UNIFIED_SERVER_CODE}'''\n")

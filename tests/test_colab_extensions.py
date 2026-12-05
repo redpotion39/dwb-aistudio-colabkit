@@ -1,0 +1,48 @@
+"""Unit tests for MuseTalk v1.5 Colab routes and Unified Notebook extensions."""
+
+from __future__ import annotations
+
+import ast
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import colab_ext_helpers
+import colab_lipsync_routes
+import unified_notebook
+
+
+class TestColabExtensions(unittest.TestCase):
+    def test_unified_notebook_embeds_lipsync_and_ext_helpers(self) -> None:
+        nb = unified_notebook.build_unified_notebook(ROOT)
+        self.assertEqual(nb["nbformat"], 4)
+        joined = "".join("".join(c.get("source") or []) for c in nb["cells"])
+        self.assertIn("colab_lipsync_routes.py", joined)
+        self.assertIn("colab_ext_helpers.py", joined)
+        self.assertIn("build_lipsync_router", joined)
+        self.assertIn("_release_gpu_models", joined)
+        self.assertIn("run_roformer_stems", joined)
+        self.assertIn("run_indextts2_tts", joined)
+        self.assertIn("run_whisperx_asr", joined)
+
+    def test_unified_server_code_is_valid_python(self) -> None:
+        ast.parse(unified_notebook.UNIFIED_SERVER_CODE)
+        ast.parse(unified_notebook.H3_ROUTES_CODE)
+        ast.parse(unified_notebook.TUNNEL_LAUNCHER_CODE)
+
+    def test_lipsync_health_fields_contract(self) -> None:
+        info = colab_lipsync_routes.lipsync_health_fields()
+        self.assertTrue(info["lipsync_supported"])
+        self.assertEqual(info["lipsync_engine"], "musetalk_1.5")
+        self.assertIn("lipsync_phase", info)
+
+    def test_clear_ext_models_is_safe_on_cpu(self) -> None:
+        colab_ext_helpers.clear_ext_models(keep="musetalk")
+
+
+if __name__ == "__main__":
+    unittest.main()

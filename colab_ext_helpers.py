@@ -211,11 +211,14 @@ def run_voxcpm2_tts(
             ref_raw, ref_wav = tmp / "ref.bin", tmp / "ref48.wav"
             ref_raw.write_bytes(base64.b64decode(ref_audio_b64))
             _to_48k_mono(ref_raw, ref_wav)
-            gen_kw["prompt_wav_path"] = str(ref_wav)
+            gen_kw["reference_wav_path"] = str(ref_wav)
             if (ref_text or "").strip():
+                gen_kw["prompt_wav_path"] = str(ref_wav)
                 gen_kw["prompt_text"] = ref_text.strip()
+            elif (voxcpm_instruct or "").strip():
+                gen_kw["text"] = f"({voxcpm_instruct.strip()}) {text}"
         elif (voxcpm_instruct or "").strip():
-            gen_kw["text"] = f"({voxcpm_instruct.strip()}){text}"
+            gen_kw["text"] = f"({voxcpm_instruct.strip()}) {text}"
 
         wav_arr = _VOXCPM_MODEL.generate(**gen_kw)
         sr = int(getattr(getattr(_VOXCPM_MODEL, "tts_model", None), "sample_rate", 48000) or 48000)

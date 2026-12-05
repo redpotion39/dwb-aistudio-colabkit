@@ -279,7 +279,13 @@ except ImportError:
     def lipsync_health_fields() -> dict:
         return {"lipsync_supported": False}
 
-from h3_tunnel_routes import build_h3_router, h3_health_fields
+try:
+    from h3_tunnel_routes import build_h3_router, h3_health_fields
+except ImportError:
+    build_h3_router = None
+
+    def h3_health_fields() -> dict:
+        return {"h3_supported": False}
 
 API_TOKEN = os.environ.get("BDUB_API_TOKEN", "").strip()
 REF_DIR = Path("/tmp/bdub_refs")
@@ -568,7 +574,8 @@ class StemsBody(BaseModel):
 
 
 app = FastAPI(title="bdub + H3 Unified Colab Worker")
-app.include_router(build_h3_router(verify_token))
+if build_h3_router is not None:
+    app.include_router(build_h3_router(verify_token))
 if build_lipsync_router is not None:
     app.include_router(build_lipsync_router(verify_token, _release_gpu_models))
 
@@ -664,7 +671,13 @@ def stems_endpoint(body: StemsBody):
     return _run_mdx_stems(raw_bytes, body.filename)
 '''
 
-TUNNEL_LAUNCHER_CODE = r'''import json
+TUNNEL_LAUNCHER_CODE = r'''#@title 🚀 Start Unified Worker + Tunnel (ngrok / Cloudflare)
+TUNNEL_PROVIDER = "ngrok" #@param ["auto", "ngrok", "cloudflare", "pinggy", "localhost.run"]
+NGROK_AUTHTOKEN = "" #@param {type:"string"}
+NGROK_DOMAIN = "" #@param {type:"string"}
+PRELOAD_VOXCPM2 = True #@param {type:"boolean"}
+
+import json
 import os
 import queue
 import re
@@ -676,6 +689,14 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+
+if PRELOAD_VOXCPM2:
+    try:
+        from huggingface_hub import snapshot_download
+        print("Preloading openbmb/VoxCPM2 weights (first run only, avoids first-request timeout)...", flush=True)
+        snapshot_download(repo_id=os.environ.get("VOXCPM_MODEL_ID", "openbmb/VoxCPM2"))
+    except Exception as _exc:
+        print(f"[warn] VoxCPM2 preload skipped: {_exc}", flush=True)
 
 subprocess.run(["pkill", "-f", "bdub_colab_server:app"], stderr=subprocess.DEVNULL)
 subprocess.run(["pkill", "-f", "cloudflared tunnel"], stderr=subprocess.DEVNULL)
@@ -698,7 +719,13 @@ if not cf_bin.is_file() or cf_bin.stat().st_size < 1_000_000:
         cf_download_err = f"cloudflared download failed: {exc}"
 
 token = secrets.token_urlsafe(24)
-env = dict(os.environ, BDUB_API_TOKEN=token, PYTHONPATH="/content:/content/dwbkit")
+env = dict(
+    os.environ,
+    BDUB_API_TOKEN=token,
+    PYTHONPATH="/content:/content/dwbkit",
+    TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
+    PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+)
 import site as _site
 _nv_roots = []
 try:
@@ -870,22 +897,30 @@ def _launch_and_match(cmd, pattern, timeout_sec, label, stop_on_429=False, fixed
     return None, None, logs, seen_rate_limit
 
 
-def _start_ngrok(auth_token):
+def _start_ngrok(auth_token, domain=""):
     try:
-        from pyngrok import ngrok
+        from pyngrok import conf, ngrok
     except ImportError:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pyngrok"], check=True)
-        from pyngrok import ngrok
+        from pyngrok import conf, ngrok
     try:
         ngrok.kill()
     except Exception:
         pass
-    ngrok.set_auth_token(auth_token)
+    for old_cfg in (Path.home() / ".config" / "ngrok" / "ngrok.yml", Path.home() / ".ngrok2" / "ngrok.yml"):
+        try:
+            old_cfg.unlink(missing_ok=True)
+        except Exception:
+            pass
+    pyngrok_cfg = conf.PyngrokConfig(auth_token=auth_token)
     tun = None
     last_exc = None
+    connect_kw = {"pyngrok_config": pyngrok_cfg}
+    if (domain or "").strip():
+        connect_kw["domain"] = domain.strip()
     for attempt in range(2):
         try:
-            tun = ngrok.connect(8765, "http")
+            tun = ngrok.connect(8765, "http", **connect_kw)
             break
         except Exception as exc:
             last_exc = exc
@@ -924,11 +959,23 @@ def _start_ngrok(auth_token):
     return _NgrokProc(), url
 
 
+def _resolve_ngrok_token():
+    direct = (NGROK_AUTHTOKEN or "").strip()
+    if direct:
+        return direct, "form"
+    for key in ("NGROK_AUTHTOKEN", "NGROK_TOKEN", "NGROK_AUTH_TOKEN", "ngrok_authtoken", "ngrok_token", "NGROK"):
+        val = _get_secret(key)
+        if val:
+            return val, f"Colab Secret ({key})"
+    return "", ""
+
+
 def _start_tunnel():
-    pref = (_get_secret("TUNNEL_PROVIDER") or "auto").lower()
+    pref = (TUNNEL_PROVIDER or _get_secret("TUNNEL_PROVIDER") or "auto").strip().lower()
     cf_token = _get_secret("CF_TUNNEL_TOKEN")
     cf_url = _get_secret("CF_TUNNEL_URL").rstrip("/")
-    ngrok_token = _get_secret("NGROK_AUTHTOKEN")
+    ngrok_token, ngrok_src = _resolve_ngrok_token()
+    ngrok_domain = (NGROK_DOMAIN or "").strip() or _get_secret("NGROK_DOMAIN")
     all_logs = []
     if cf_download_err:
         all_logs.append(cf_download_err)
@@ -946,10 +993,14 @@ def _start_tunnel():
         if proc and url:
             return proc, url, "cloudflare-named", all_logs
 
+    if pref == "ngrok" and not ngrok_token:
+        print("[ngrok] ยังไม่ได้ใส่ NGROK_AUTHTOKEN (กรอกในช่องฟอร์มด้านบน หรือเพิ่มใน Colab Secrets ชื่อ NGROK_AUTHTOKEN แล้วเปิด Notebook access) — สลับไป Tunnel สำรองให้อัตโนมัติ...", flush=True)
+        pref = "auto"
+
     if ngrok_token and pref in ("auto", "ngrok"):
-        print("Trying ngrok Tunnel...", flush=True)
+        print(f"Trying ngrok Tunnel (token from {ngrok_src})...", flush=True)
         try:
-            proc, url = _start_ngrok(ngrok_token)
+            proc, url = _start_ngrok(ngrok_token, domain=ngrok_domain)
             if proc and url:
                 return proc, url, "ngrok", all_logs
             msg = "[ngrok] health check failed"
@@ -1129,6 +1180,53 @@ def build_unified_notebook(h3_root: str | Path, title: str = "bdub-h3-unified-co
                 "!pip install -q --prefer-binary onnxruntime-gpu || pip install -q --prefer-binary onnxruntime\n"
                 "!curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64\n"
                 "!chmod +x /usr/local/bin/cloudflared\n"
+                "!ffmpeg -version | head -n 2\n"
+            ),
+            cell("".join(setup_parts)),
+            cell(TUNNEL_LAUNCHER_CODE),
+        ],
+    }
+
+
+def build_dub_only_notebook(h3_root: str | Path, title: str = "bdub_voxcpm2_voice_only") -> dict[str, Any]:
+    """Build a lightweight fast-boot Colab notebook for voice-only dubbing (VoxCPM2 + faster-whisper + ngrok)."""
+    root = Path(h3_root)
+    setup_parts = ["from pathlib import Path\n"]
+    ext_path = root / "colab_ext_helpers.py"
+    if ext_path.is_file():
+        ext_src = ext_path.read_text(encoding="utf-8-sig")
+        setup_parts.append(f"Path('/content/colab_ext_helpers.py').write_text({ext_src!r}, encoding='utf-8')\n")
+    setup_parts.append(f"SERVER_CODE = r'''{UNIFIED_SERVER_CODE}'''\n")
+    setup_parts.append("Path('/content/bdub_colab_server.py').write_text(SERVER_CODE, encoding='utf-8')\n")
+    setup_parts.append("print('Wrote lightweight bdub VoxCPM2 voice-only worker files.')\n")
+
+    def cell(code: str) -> dict[str, Any]:
+        return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": code.splitlines(True)}
+
+    return {
+        "nbformat": 4,
+        "nbformat_minor": 4,
+        "metadata": {
+            "accelerator": "GPU",
+            "colab": {"name": f"{title}.ipynb", "gpuType": "T4", "provenance": []},
+            "kernelspec": {"display_name": "Python 3", "name": "python3"},
+            "language_info": {"name": "python"},
+        },
+        "cells": [
+            {
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": [
+                    "# bdub Voice-Only Colab Worker: VoxCPM2 (48kHz ไทย + 30 ภาษา) + faster-whisper + ngrok\n\n",
+                    "โหมดเบาเปิดไวสุด ๆ สำหรับงาน **เจนเสียงพากย์อย่างเดียว** (ไม่ลง H3 / MuseTalk / Stem Separator)\n",
+                    "- ดึง **`NGROK_AUTHTOKEN`** จาก Colab Secrets (รูปกุญแจด้านซ้าย) หรือกรอกในฟอร์มเซลล์สุดท้ายได้ทันที\n",
+                    "- รองรับทั้ง **Voice Design** (ปั้นเสียงจากข้อความ) และ **Voice Cloning** (ล็อกเสียงด้วย `reference_wav_path`)\n",
+                    "- แนะนำ **L4 GPU** (เร็วกว่า T4 3–4 เท่า) หรือ **T4 GPU** ฟรีก็รันได้สบาย",
+                ],
+            },
+            cell(
+                '!nvidia-smi || echo "No GPU detected - running in CPU test mode"\n'
+                "!pip install -q --prefer-binary voxcpm faster-whisper soundfile fastapi uvicorn pyngrok pythainlp huggingface_hub\n"
                 "!ffmpeg -version | head -n 2\n"
             ),
             cell("".join(setup_parts)),

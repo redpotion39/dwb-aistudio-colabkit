@@ -61,6 +61,72 @@ def lipsync_health_fields() -> dict[str, Any]:
     }
 
 
+_PREPROCESSING_PY313 = r'''"""Python 3.13-safe MuseTalk preprocessing using face_alignment (no mmcv/mmpose required)."""
+import cv2
+import face_alignment
+import numpy as np
+import torch
+from tqdm import tqdm
+
+coord_placeholder = (0.0, 0.0, 0.0, 0.0)
+_FA = None
+
+
+def _get_fa():
+    global _FA
+    if _FA is None:
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        _FA = face_alignment.FaceAlignment(face_alignment.LandmarksType.TWO_D, flip_input=False, device=dev)
+    return _FA
+
+
+def read_imgs(img_list):
+    frames = []
+    for img_path in tqdm(img_list, desc="reading images"):
+        frames.append(cv2.imread(img_path))
+    return frames
+
+
+def get_landmark_and_bbox(img_list, upperbondrange=0):
+    frames = read_imgs(img_list)
+    fa = _get_fa()
+    coords_list = []
+    last_bbox = None
+    # Detect every frame (or reuse when frames are identical static portraits for 25x speedup).
+    prev_hash = None
+    for frame in tqdm(frames, desc="detecting faces (face_alignment)"):
+        if frame is None:
+            coords_list.append(coord_placeholder)
+            continue
+        # Fast fingerprint for static portrait frames
+        f_hash = hash(frame[::16, ::16].tobytes())
+        if prev_hash is not None and f_hash == prev_hash and last_bbox is not None:
+            coords_list.append(last_bbox)
+            continue
+        prev_hash = f_hash
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        preds = fa.get_landmarks(rgb)
+        if not preds:
+            coords_list.append(last_bbox if last_bbox is not None else coord_placeholder)
+            continue
+        lm = preds[0]  # (68, 2)
+        h, w = frame.shape[:2]
+        x1 = int(max(0, np.min(lm[:, 0])))
+        x2 = int(min(w, np.max(lm[:, 0])))
+        # Upper bound around nose bridge (index 29) + shift, matching MuseTalk convention
+        half_face_coord = int(lm[29, 1]) + int(upperbondrange)
+        y1 = max(0, half_face_coord - (int(np.max(lm[:, 1])) - half_face_coord))
+        y2 = int(min(h, np.max(lm[:, 1])))
+        # Pad slightly for clean chin/cheek blending
+        pad_x = int((x2 - x1) * 0.08)
+        pad_y = int((y2 - y1) * 0.06)
+        bbox = (max(0, x1 - pad_x), max(0, y1 - pad_y), min(w, x2 + pad_x), min(h, y2 + pad_y))
+        last_bbox = bbox
+        coords_list.append(bbox)
+    return coords_list, frames
+'''
+
+
 def _ensure_musetalk_installed(report: Callable[[str], None]) -> Path:
     """Lazy-clone and download MuseTalk v1.5 weights into /content/MuseTalk on first use."""
     inf_script = MUSETALK_DIR / "scripts" / "inference.py"
@@ -72,23 +138,53 @@ def _ensure_musetalk_installed(report: Callable[[str], None]) -> Path:
                 ["git", "clone", "--depth", "1", "https://github.com/TMElyralab/MuseTalk.git", str(MUSETALK_DIR)],
                 check=True,
             )
-        req = MUSETALK_DIR / "requirements.txt"
-        if req.is_file():
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(req)], check=False)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "openmim", "huggingface_hub"], check=False)
-        subprocess.run(["mim", "install", "mmengine", "mmcv==2.0.1", "mmdet==3.1.0", "mmpose==1.1.0"], check=False)
+        subprocess.run(
+            [
+                sys.executable, "-m", "pip", "install", "-q",
+                "diffusers>=0.30.2", "accelerate", "transformers", "einops", "omegaconf",
+                "ffmpeg-python", "moviepy", "imageio", "imageio-ffmpeg", "librosa", "scipy",
+                "opencv-python-headless", "face-alignment", "huggingface_hub", "tqdm", "pyyaml",
+            ],
+            check=False,
+        )
+
+    # Patch MuseTalk preprocessing.py to use face_alignment (Python 3.13 compatible, zero mmcv/mmpose).
+    prep_py = MUSETALK_DIR / "musetalk" / "utils" / "preprocessing.py"
+    if prep_py.is_file() and "face_alignment" not in prep_py.read_text(encoding="utf-8", errors="ignore"):
+        prep_py.write_text(_PREPROCESSING_PY313, encoding="utf-8")
 
     models_dir = MUSETALK_DIR / "models"
-    v15_unet = models_dir / "musetalkV15" / "unet.pth"
-    if not v15_unet.is_file():
-        report("กำลังดาวน์โหลดน้ำหนักโมเดล MuseTalk v1.5...")
-        dl_sh = MUSETALK_DIR / "download_weights.sh"
-        if dl_sh.is_file():
-            subprocess.run(["bash", str(dl_sh)], cwd=str(MUSETALK_DIR), check=True)
-        else:
-            from huggingface_hub import snapshot_download
+    models_dir.mkdir(parents=True, exist_ok=True)
+    from huggingface_hub import hf_hub_download, snapshot_download
 
-            snapshot_download(repo_id="TMElyralab/MuseTalk", local_dir=str(models_dir))
+    if not (models_dir / "musetalkV15" / "unet.pth").is_file():
+        report("กำลังดาวน์โหลด MuseTalk v1.5 core weights...")
+        snapshot_download(repo_id="TMElyralab/MuseTalk", local_dir=str(models_dir))
+
+    sd_vae_dir = models_dir / "sd-vae"
+    if not (sd_vae_dir / "config.json").is_file():
+        report("กำลังดาวน์โหลด sd-vae-ft-mse...")
+        sd_vae_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("config.json", "diffusion_pytorch_model.bin"):
+            hf_hub_download(repo_id="stabilityai/sd-vae-ft-mse", filename=fname, local_dir=str(sd_vae_dir))
+
+    whisper_dir = models_dir / "whisper"
+    if not (whisper_dir / "config.json").is_file():
+        report("กำลังดาวน์โหลด whisper-tiny...")
+        whisper_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("config.json", "pytorch_model.bin", "preprocessor_config.json"):
+            hf_hub_download(repo_id="openai/whisper-tiny", filename=fname, local_dir=str(whisper_dir))
+
+    bisent_dir = models_dir / "face-parse-bisent"
+    bisent_dir.mkdir(parents=True, exist_ok=True)
+    if not (bisent_dir / "79999_iter.pth").is_file():
+        report("กำลังดาวน์โหลด face-parse-bisent...")
+        hf_hub_download(repo_id="ManyOtherFunctions/face-parse-bisent", filename="79999_iter.pth", local_dir=str(bisent_dir))
+    res18 = bisent_dir / "resnet18-5c106cde.pth"
+    if not res18.is_file():
+        import urllib.request
+
+        urllib.request.urlretrieve("https://download.pytorch.org/models/resnet18-5c106cde.pth", str(res18))
     return MUSETALK_DIR
 
 
@@ -152,11 +248,39 @@ def _run_musetalk_job(job: dict[str, Any], box: Path, report: Callable[[str], No
         cmd.extend(["--left_cheek_width", "60", "--right_cheek_width", "60", "--extra_margin", "12"])
 
     report(f"กำลังรัน MuseTalk v1.5 (fps={fps}, batch={batch_size}, papercut={papercut_mode})...")
-    env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
-    proc = subprocess.run(cmd, cwd=str(mt_dir), env=env, capture_output=True, text=True)
-    if proc.returncode != 0:
-        err_tail = (proc.stderr or proc.stdout or "")[-500:]
-        raise RuntimeError(f"MuseTalk inference failed (rc={proc.returncode}): {err_tail}")
+    env = dict(
+        os.environ,
+        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+        TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
+        PYTHONUNBUFFERED="1",
+    )
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(mt_dir),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    tail_lines: list[str] = []
+    pct_re = re.compile(r"(\d{1,3})%\|")
+    last_rep = time.monotonic()
+    if proc.stdout:
+        for line in proc.stdout:
+            clean = line.strip()
+            if clean:
+                tail_lines.append(clean)
+                if len(tail_lines) > 40:
+                    tail_lines.pop(0)
+                m = pct_re.search(clean)
+                if m and (time.monotonic() - last_rep >= 3.0):
+                    report(f"MuseTalk v1.5: {clean[:120]}")
+                    last_rep = time.monotonic()
+    rc = proc.wait()
+    if rc != 0:
+        err_tail = "\n".join(tail_lines[-15:])[-500:]
+        raise RuntimeError(f"MuseTalk inference failed (rc={rc}): {err_tail}")
 
     mp4s = sorted(out_dir.rglob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not mp4s:

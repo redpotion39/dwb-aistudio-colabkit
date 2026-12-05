@@ -45,6 +45,18 @@ class TestColabExtensions(unittest.TestCase):
     def test_clear_ext_models_is_safe_on_cpu(self) -> None:
         colab_ext_helpers.clear_ext_models(keep="musetalk")
 
+    def test_dub_only_notebook_is_lightweight_and_supports_colab_ngrok_secrets(self) -> None:
+        nb = unified_notebook.build_dub_only_notebook(ROOT)
+        self.assertEqual(nb["nbformat"], 4)
+        joined = "".join("".join(c.get("source") or []) for c in nb["cells"])
+        self.assertIn("colab_ext_helpers.py", joined)
+        self.assertIn("run_voxcpm2_tts", joined)
+        self.assertIn("_resolve_ngrok_token", joined)
+        install_cell = "".join(nb["cells"][1].get("source") or [])
+        self.assertNotIn("colab_lipsync_routes.py", joined)
+        self.assertNotIn("audio-separator", install_cell)
+        self.assertIn("voxcpm", install_cell)
+
 
 if __name__ == "__main__":
     unittest.main()

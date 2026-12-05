@@ -216,7 +216,7 @@ def _run_musetalk_job(job: dict[str, Any], box: Path, report: Callable[[str], No
     if _RELEASE_GPU_CB is not None:
         _RELEASE_GPU_CB(engine)
     fps = int(job.get("fps") or 25)
-    batch_size = max(1, min(16, int(job.get("batch_size") or 8)))
+    batch_size = max(1, min(32, int(job.get("batch_size") or 8)))
     bbox_shift = int(job.get("bbox_shift") or 0)
     papercut_mode = bool(job.get("papercut_mode", False))
 
@@ -335,10 +335,12 @@ def _worker_loop() -> None:
 
             out_mp4 = _run_musetalk_job(job, box, report)
             elapsed = round(time.time() - started, 2)
+            done_eng = "latentsync" if str(job.get("engine") or "").lower() == "latentsync" else "musetalk_1.5"
             _write_json(
                 st_path,
                 {
-                    "id": job_id, "status": "done", "phase": "done", "engine": "musetalk_1.5",
+                    "id": job_id, "status": "done", "phase": "done", "engine": done_eng,
+                    "restore_face": bool(job.get("restore_face", False)),
                     "started_at": started, "elapsed_sec": elapsed,
                     "bytes": out_mp4.stat().st_size, "sha256": _sha256_file(out_mp4), "detail": "เสร็จแล้ว",
                 },

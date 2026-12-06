@@ -285,7 +285,7 @@ except ImportError:
     build_media_router = None
 
     def media_health_fields() -> dict:
-        return {"bgm_gen_supported": False, "foley_supported": False, "enhance_supported": False}
+        return {"bgm_gen_supported": False, "sfx_supported": False, "foley_supported": False, "enhance_supported": False}
 
 try:
     from h3_tunnel_routes import build_h3_router, h3_health_fields
@@ -594,7 +594,7 @@ if build_media_router is not None:
 def health():
     dev, hw = detect_hardware()
     return {
-        "status": "ok", "tts_provider": "voxcpm2", "asr_provider": "faster_whisper",
+        "status": "ok", "worker_version": "v2.3.0", "tts_provider": "voxcpm2", "asr_provider": "faster_whisper",
         "indextts2_supported": True, "voxcpm2_supported": True, "stems_supported": True,
         "roformer_supported": True, "whisperx_supported": True,
         "device": dev, "gpu": hw, "auth_required": bool(API_TOKEN),
@@ -1119,7 +1119,7 @@ if not public_url:
     )
 
 print("=" * 64)
-print("Unified bdub + H3 Colab Worker READY! Paste into BOTH bdub (4198) & h3 (4197):")
+print("Unified bdub + H3 Colab Worker [v2.3.0] READY! Paste into BStudio Hub (8787/hub), bdub (4198), or h3 (4197):")
 print(f"Tunnel URL : {public_url}")
 print(f"API_TOKEN  : {token}")
 print(f"Provider   : {tunnel_provider}")
@@ -1180,17 +1180,17 @@ def build_unified_notebook(
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    "# Unified Colab Worker: VoxCPM2 + MuseTalk v1.5 + BS-RoFormer + WhisperX + H3 Video\n\n",
-                    "รันเซสชันเดียวเชื่อมได้ทั้ง **BStudio Hub (8787)**, **bdub Studio (4198)** และ **H3 Video Board (4197)** ผ่าน Tunnel + `API_TOKEN`\n",
-                    "- **T4 GPU (15 GB):** รัน `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning), `MuseTalk v1.5` Lip-Sync, `BS-RoFormer` แยกเสียง, `WhisperX`/`faster-whisper` พร้อมระบบสลับ VRAM อัตโนมัติ\n",
-                    "- **L4 GPU:** รันครบทุกอย่างรวม H3 เต็มความละเอียด + RelayVSR 2×\n",
-                    "- (MuseTalk v1.5, IndexTTS-2 และ ComfyUI H3 จะติดตั้งอัตโนมัติเฉพาะเมื่อมีการเรียกใช้งานครั้งแรก)",
+                    "# [v2.3.0] Unified Colab Worker: VoxCPM2 + ACE-Step 1.5 (Thai Songs/Chanting) + MMAudio/TangoFlux SFX + Lip-Sync + H3\n\n",
+                    "รันเซสชันเดียวเชื่อมได้ทั้ง **BStudio Hub (8787)**, **bdub Studio (4198)**, **H3 Video Board (4197)** และ **MCP `vproject-audio`** ผ่าน Tunnel + `API_TOKEN`\n",
+                    "- **T4 GPU (15 GB):** รัน `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning), `ACE-Step 1.5` (เพลงร้องไทย/บทสวดมนต์+Ref-Audio), `MMAudio`/`TangoFlux` (Text-to-SFX & Foley), `MuseTalk v1.5`, `BS-RoFormer`, `WhisperX`\n",
+                    "- **L4 GPU (24 GB แนะนำ):** รันครบทุกอย่างรวม `LatentSync v1.6`, `CodeFormer`, `Resemble Enhance` และ `H3` + `RelayVSR 2×`\n",
+                    "- (โมเดลเสริมอย่าง ACE-Step 1.5, MMAudio, TangoFlux, MuseTalk v1.5, IndexTTS-2 และ ComfyUI H3 จะติดตั้งอัตโนมัติเฉพาะเมื่อมีการเรียกใช้งานครั้งแรก)",
                 ],
             },
             cell(
                 '!nvidia-smi || echo "No GPU detected - running in CPU test mode (bdub only)"\n'
                 "!apt-get -qq install -y sox libsox-fmt-all >/dev/null 2>&1 || true\n"
-                "!pip install -q --prefer-binary voxcpm audio-separator faster-whisper soundfile fastapi uvicorn pyngrok pythainlp nvidia-cublas-cu12 nvidia-cudnn-cu12\n"
+                '!pip install -q --prefer-binary "transformers>=4.51.0,<4.58.0" voxcpm audio-separator faster-whisper soundfile fastapi uvicorn pyngrok pythainlp nvidia-cublas-cu12 nvidia-cudnn-cu12\n'
                 "!pip install -q --prefer-binary onnxruntime-gpu || pip install -q --prefer-binary onnxruntime\n"
                 "!curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64\n"
                 "!chmod +x /usr/local/bin/cloudflared\n"
@@ -1210,10 +1210,11 @@ def build_dub_only_notebook(
     """Build a lightweight fast-boot Colab notebook for voice-only dubbing (VoxCPM2 + faster-whisper + ngrok)."""
     root = Path(h3_root)
     setup_parts = ["from pathlib import Path\n"]
-    ext_path = root / "colab_ext_helpers.py"
-    if ext_path.is_file():
-        ext_src = ext_path.read_text(encoding="utf-8-sig")
-        setup_parts.append(f"Path('/content/colab_ext_helpers.py').write_text({ext_src!r}, encoding='utf-8')\n")
+    for ext_name in ("colab_media_routes.py", "colab_ext_helpers.py"):
+        ext_path = root / ext_name
+        if ext_path.is_file():
+            ext_src = ext_path.read_text(encoding="utf-8-sig")
+            setup_parts.append(f"Path('/content/{ext_name}').write_text({ext_src!r}, encoding='utf-8')\n")
     setup_parts.append(f"SERVER_CODE = r'''{UNIFIED_SERVER_CODE}'''\n")
     setup_parts.append("Path('/content/bdub_colab_server.py').write_text(SERVER_CODE, encoding='utf-8')\n")
     setup_parts.append("print('Wrote lightweight bdub VoxCPM2 voice-only worker files.')\n")
@@ -1235,16 +1236,16 @@ def build_dub_only_notebook(
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    "# bdub Voice-Only Colab Worker: VoxCPM2 (48kHz ไทย + 30 ภาษา) + faster-whisper + ngrok\n\n",
-                    "โหมดเบาเปิดไวสุด ๆ สำหรับงาน **เจนเสียงพากย์อย่างเดียว** (ไม่ลง H3 / MuseTalk / Stem Separator)\n",
-                    "- ดึง **`NGROK_AUTHTOKEN`** จาก Colab Secrets (รูปกุญแจด้านซ้าย) หรือกรอกในฟอร์มเซลล์สุดท้ายได้ทันที\n",
-                    "- รองรับทั้ง **Voice Design** (ปั้นเสียงจากข้อความ) และ **Voice Cloning** (ล็อกเสียงด้วย `reference_wav_path`)\n",
-                    "- แนะนำ **L4 GPU** (เร็วกว่า T4 3–4 เท่า) หรือ **T4 GPU** ฟรีก็รันได้สบาย",
+                    "# [v2.3.0] bdub T4 Audio-All-in-One Colab Worker: VoxCPM2 + ACE-Step 1.5 + MMAudio/TangoFlux SFX + faster-whisper\n\n",
+                    "โหมดเบาเปิดไวบน **T4 GPU ฟรี** สำหรับงาน **เสียงครบวงจร** (ไม่ลง H3 / MuseTalk / LatentSync)\n",
+                    "- **พร้อมใช้ทันที:** `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning) + `faster-whisper`\n",
+                    "- **Lazy-Load เมื่อเรียกใช้ (ไม่กินเวลาบูต/VRAM ก่อนเรียก):** `ACE-Step 1.5` (เพลงร้องไทย/สวดมนต์+Ref-Audio), `MMAudio`/`TangoFlux` (Text-to-SFX & Foley), `Resemble Enhance`\n",
+                    "- ดึง **`NGROK_AUTHTOKEN`** จาก Colab Secrets (รูปกุญแจด้านซ้าย) หรือกรอกในฟอร์มเซลล์สุดท้ายได้ทันที",
                 ],
             },
             cell(
                 '!nvidia-smi || echo "No GPU detected - running in CPU test mode"\n'
-                "!pip install -q --prefer-binary voxcpm faster-whisper soundfile fastapi uvicorn pyngrok pythainlp huggingface_hub\n"
+                '!pip install -q --prefer-binary "transformers>=4.51.0,<4.58.0" voxcpm faster-whisper soundfile fastapi uvicorn pyngrok pythainlp huggingface_hub\n'
                 "!ffmpeg -version | head -n 2\n"
             ),
             cell("".join(setup_parts)),

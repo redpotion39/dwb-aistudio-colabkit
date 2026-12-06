@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
 
 import colab_ext_helpers
 import colab_lipsync_routes
+import colab_media_routes
 import unified_notebook
 
 
@@ -28,6 +29,7 @@ class TestColabExtensions(unittest.TestCase):
         self.assertIn("build_lipsync_router", joined)
         self.assertIn("build_media_router", joined)
         self.assertIn("bgm_gen_supported", joined)
+        self.assertIn("sfx_supported", joined)
         self.assertIn("foley_supported", joined)
         self.assertIn("enhance_supported", joined)
         self.assertIn("_release_gpu_models", joined)
@@ -62,6 +64,18 @@ class TestColabExtensions(unittest.TestCase):
         self.assertNotIn("colab_lipsync_routes.py", joined)
         self.assertNotIn("audio-separator", install_cell)
         self.assertIn("voxcpm", install_cell)
+
+    def test_media_routes_sfx_and_thai_bgm_contract(self) -> None:
+        info = colab_media_routes.media_health_fields()
+        self.assertTrue(info["bgm_gen_supported"])
+        self.assertTrue(info["sfx_supported"])
+        self.assertIn("th", info["bgm_languages"])
+        self.assertIn("mmaudio", info["sfx_engines"])
+        bgm = colab_media_routes.BGMGenPayload(prompt="Thai pop", lyrics="[verse]\nสวัสดี", language="th")
+        self.assertEqual(bgm.language, "th")
+        self.assertFalse(bgm.instrumental)
+        sfx = colab_media_routes.SFXGenPayload(prompt="temple bell", duration_sec=4.0)
+        self.assertEqual(sfx.engine, "auto")
 
 
 if __name__ == "__main__":

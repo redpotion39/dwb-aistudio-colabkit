@@ -32,6 +32,9 @@ HEX32 = re.compile(r"^[a-f0-9]{32}$")
 
 _Q: queue.Queue[str] = queue.Queue()
 _STATE_LOCK = threading.Lock()
+_COMFY_LOCK = threading.Lock()
+_COMFY_PROC = None
+_COMFY_LOADED = None
 _WORKER_STARTED = False
 _CURRENT = {"job": None, "detail": "", "phase": "ready"}
 
@@ -66,7 +69,7 @@ def detect_h3_profile() -> tuple[bool, str | None, bool, str]:
             import live_recipe
             try:
                 prof = live_recipe.gpu_profile(gpu_name)
-                return True, prof, (prof == "l4"), gpu_name
+                return True, prof, (prof != "t4"), gpu_name
             except ValueError as exc:
                 return False, None, False, f"{gpu_name} ({exc})"
     except Exception:
@@ -88,13 +91,39 @@ def h3_health_fields() -> dict:
     }
 
 
+def release_h3_comfy() -> bool:
+    """Terminate idle ComfyUI process so audio/lip-sync models do not OOM on L4/T4."""
+    global _COMFY_PROC, _COMFY_LOADED
+    with _STATE_LOCK:
+        if _CURRENT.get("phase") == "rendering":
+            return False
+    with _COMFY_LOCK:
+        proc = _COMFY_PROC
+        if proc is None:
+            _COMFY_LOADED = None
+            return False
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+        _COMFY_PROC = None
+        _COMFY_LOADED = None
+    import gc
+    gc.collect()
+    return True
+
+
 def _worker_loop() -> None:
+    global _COMFY_PROC, _COMFY_LOADED
     import live_recipe
     import live_worker
     import relay
 
-    proc = None
-    loaded = None
     while True:
         job_id = _Q.get()
         box = JOBS_DIR / job_id
@@ -103,12 +132,13 @@ def _worker_loop() -> None:
             job = json.loads((box / "request.json").read_text(encoding="utf-8"))
             ok, gpu, _, hw_desc = detect_h3_profile()
             if not ok or not gpu:
-                raise RuntimeError(f"H3 ต้องการ NVIDIA T4 หรือ L4 (พบ {hw_desc})")
+                raise RuntimeError(f"H3 ต้องการ NVIDIA T4, L4, A100 หรือ H100 (พบ {hw_desc})")
             recipe = job["recipe"]
             supported = (live_recipe.T4_RECIPE,) if gpu == "t4" else (live_recipe.RECIPE, relay.RECIPE)
             if recipe not in supported:
                 raise RuntimeError("เทคนี้ใช้ workflow คนละ GPU กับ Colab runtime ปัจจุบัน")
-            label = {relay.RECIPE: "RelayVSR 2×", live_recipe.T4_RECIPE: "RedCraft H3 · T4", live_recipe.RECIPE: "RedCraft H3"}[recipe]
+            gpu_tag = {"a100": " · A100", "h100": " · H100", "l4": " · L4"}.get(gpu, "")
+            label = {relay.RECIPE: f"RelayVSR 2×{gpu_tag}", live_recipe.T4_RECIPE: "RedCraft H3 · T4", live_recipe.RECIPE: f"RedCraft H3{gpu_tag}"}[recipe]
             started_at = time.time()
             st = {"id": job_id, "status": "running", "phase": "rendering", "gpu": gpu, "started_at": started_at, "detail": f"เตรียม {label}"}
             _write_json(st_path, st)
@@ -123,15 +153,19 @@ def _worker_loop() -> None:
                 print(f"[h3] {msg}", flush=True)
 
             before = time.monotonic()
-            if loaded != recipe:
-                report(f"เตรียม {label} · {job.get('shot', '')}")
-                if proc is not None:
-                    proc.terminate()
-                    proc.wait(timeout=60)
-                    proc = None
-                live_worker.install_comfy(recipe)
-                proc = live_worker.setup(lambda d: report(f"{label} · {d}"), recipe)
-                loaded = recipe
+            with _COMFY_LOCK:
+                if _COMFY_LOADED != recipe or _COMFY_PROC is None or _COMFY_PROC.poll() is not None:
+                    report(f"เตรียม {label} · {job.get('shot', '')}")
+                    if _COMFY_PROC is not None:
+                        try:
+                            _COMFY_PROC.terminate()
+                            _COMFY_PROC.wait(timeout=30)
+                        except Exception:
+                            _COMFY_PROC.kill()
+                        _COMFY_PROC = None
+                    live_worker.install_comfy(recipe)
+                    _COMFY_PROC = live_worker.setup(lambda d: report(f"{label} · {d}"), recipe)
+                    _COMFY_LOADED = recipe
             run_start = time.monotonic()
             prep_sec = round(run_start - before, 2)
             if recipe == relay.RECIPE:
@@ -288,12 +322,15 @@ except ImportError:
         return {"bgm_gen_supported": False, "sfx_supported": False, "foley_supported": False, "enhance_supported": False}
 
 try:
-    from h3_tunnel_routes import build_h3_router, h3_health_fields
+    from h3_tunnel_routes import build_h3_router, h3_health_fields, release_h3_comfy
 except ImportError:
     build_h3_router = None
 
     def h3_health_fields() -> dict:
         return {"h3_supported": False}
+
+    def release_h3_comfy() -> bool:
+        return False
 
 API_TOKEN = os.environ.get("BDUB_API_TOKEN", "").strip()
 REF_DIR = Path("/tmp/bdub_refs")
@@ -302,9 +339,11 @@ _ASR_MODEL, _STEM_SESSION, _STEM_CFG = None, None, None
 
 
 def _release_gpu_models(keep: str = "") -> None:
-    """Evict competing GPU models before loading heavy T4 workloads (MuseTalk/VoxCPM2/IndexTTS-2/RoFormer/WhisperX)."""
+    """Evict competing GPU models before loading heavy workloads (MuseTalk/VoxCPM2/ACE-Step/RoFormer/WhisperX)."""
     global _ASR_MODEL, _STEM_SESSION
     import gc
+    if keep != "h3":
+        release_h3_comfy()
     if keep != "asr":
         _ASR_MODEL = None
     if keep != "mdx":
@@ -1180,10 +1219,11 @@ def build_unified_notebook(
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    "# [v2.3.0] Unified Colab Worker: VoxCPM2 + ACE-Step 1.5 (Thai Songs/Chanting) + MMAudio/TangoFlux SFX + Lip-Sync + H3\n\n",
+                    "# [v2.3.1] Unified Colab Worker: VoxCPM2 + ACE-Step 1.5 (Thai Songs/Chanting) + MMAudio/TangoFlux SFX + Lip-Sync + H3\n\n",
                     "รันเซสชันเดียวเชื่อมได้ทั้ง **BStudio Hub (8787)**, **bdub Studio (4198)**, **H3 Video Board (4197)** และ **MCP `vproject-audio`** ผ่าน Tunnel + `API_TOKEN`\n",
-                    "- **T4 GPU (15 GB):** รัน `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning), `ACE-Step 1.5` (เพลงร้องไทย/บทสวดมนต์+Ref-Audio), `MMAudio`/`TangoFlux` (Text-to-SFX & Foley), `MuseTalk v1.5`, `BS-RoFormer`, `WhisperX`\n",
-                    "- **L4 GPU (24 GB แนะนำ):** รันครบทุกอย่างรวม `LatentSync v1.6`, `CodeFormer`, `Resemble Enhance` และ `H3` + `RelayVSR 2×`\n",
+                    "- **A100 (40/80 GB) / H100 (80 GB) (เร็วสุด 3–4× สำหรับ H3):** เจน H3 10–12 วิเต็มความละเอียดไวกว่า L4 หลายเท่า (เปิด `--highvram` อัตโนมัติบนการ์ด 80 GB) พร้อม `LatentSync v1.6`, `CodeFormer`, `RelayVSR 2×`\n",
+                    "- **L4 GPU (24 GB แนะนำประหยัด):** รันครบทุกอย่างรวม `LatentSync v1.6`, `CodeFormer`, `Resemble Enhance` และ `H3` + `RelayVSR 2×`\n",
+                    "- **T4 GPU (15 GB):** รัน `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning), `ACE-Step 1.5`, `MMAudio`/`TangoFlux`, `MuseTalk v1.5`, `BS-RoFormer`, `WhisperX` (H3 พรีวิวไม่เกิน 5 วิ)\n",
                     "- (โมเดลเสริมอย่าง ACE-Step 1.5, MMAudio, TangoFlux, MuseTalk v1.5, IndexTTS-2 และ ComfyUI H3 จะติดตั้งอัตโนมัติเฉพาะเมื่อมีการเรียกใช้งานครั้งแรก)",
                 ],
             },
@@ -1236,8 +1276,8 @@ def build_dub_only_notebook(
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    "# [v2.3.0] bdub T4 Audio-All-in-One Colab Worker: VoxCPM2 + ACE-Step 1.5 + MMAudio/TangoFlux SFX + faster-whisper\n\n",
-                    "โหมดเบาเปิดไวบน **T4 GPU ฟรี** สำหรับงาน **เสียงครบวงจร** (ไม่ลง H3 / MuseTalk / LatentSync)\n",
+                    "# [v2.3.1] bdub T4/L4/A100 Audio-All-in-One Colab Worker: VoxCPM2 + ACE-Step 1.5 + MMAudio/TangoFlux SFX + faster-whisper\n\n",
+                    "โหมดเบาเปิดไวบน **T4 GPU ฟรี** (หรือ L4 / A100) สำหรับงาน **เสียงครบวงจร** (ไม่ลง H3 / MuseTalk / LatentSync)\n",
                     "- **พร้อมใช้ทันที:** `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning) + `faster-whisper`\n",
                     "- **Lazy-Load เมื่อเรียกใช้ (ไม่กินเวลาบูต/VRAM ก่อนเรียก):** `ACE-Step 1.5` (เพลงร้องไทย/สวดมนต์+Ref-Audio), `MMAudio`/`TangoFlux` (Text-to-SFX & Foley), `Resemble Enhance`\n",
                     "- ดึง **`NGROK_AUTHTOKEN`** จาก Colab Secrets (รูปกุญแจด้านซ้าย) หรือกรอกในฟอร์มเซลล์สุดท้ายได้ทันที",

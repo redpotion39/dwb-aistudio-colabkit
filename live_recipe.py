@@ -40,9 +40,13 @@ def gpu_profile(name):
     gpu = name.strip().upper()
     if gpu in ("T4", "TESLA T4", "NVIDIA T4", "NVIDIA TESLA T4"):
         return "t4"
-    if gpu in ("L4", "NVIDIA L4"):
+    if "A100" in gpu:
+        return "a100"
+    if "H100" in gpu:
+        return "h100"
+    if gpu in ("L4", "NVIDIA L4") or any(tag in gpu for tag in ("L40", "A10G", "A6000", "RTX 4090", "RTX 5090")):
         return "l4"
-    raise ValueError(f"เลือก NVIDIA L4 หรือ T4 (พบ {name.strip() or 'ไม่พบ GPU'})")
+    raise ValueError(f"เลือก NVIDIA A100, H100, L4 หรือ T4 (พบ {name.strip() or 'ไม่พบ GPU'})")
 
 
 def checksum(path):

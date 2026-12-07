@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
+import importlib.util
 import json
 import os
 import queue
@@ -14,6 +16,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,7 +26,8 @@ from pydantic import BaseModel, Field
 
 LIPSYNC_JOBS_DIR = Path("/tmp/musetalk_jobs")
 LIPSYNC_JOBS_DIR.mkdir(parents=True, exist_ok=True)
-MUSETALK_DIR = Path(os.environ.get("MUSETALK_DIR", "/content/MuseTalk"))
+_WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
+MUSETALK_DIR = Path(os.environ.get("MUSETALK_DIR", str(_WORKER_ROOT / "MuseTalk")))
 HEX32 = re.compile(r"^[a-f0-9]{32}$")
 
 _Q: queue.Queue[str] = queue.Queue()
@@ -31,6 +35,45 @@ _LOCK = threading.Lock()
 _WORKER_STARTED = False
 _CURRENT: dict[str, Any] = {"job": None, "phase": "ready", "detail": ""}
 _RELEASE_GPU_CB: Callable[[str], None] | None = None
+_GPU_LOCK: Any = None
+_MAX_RETAINED_JOBS = 6
+_JOB_TTL_SEC = 3600.0
+
+
+def _decode_b64_or_400(raw_b64: str, field_name: str) -> bytes:
+    try:
+        return base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 in {field_name}: {exc}") from exc
+
+
+def _prune_old_jobs(keep_job_id: str | None = None) -> None:
+    """Prune old /tmp/musetalk_jobs directories to prevent Colab disk exhaustion."""
+    try:
+        with _LOCK:
+            active_id = _CURRENT.get("job")
+        now = time.time()
+        dirs = [p for p in LIPSYNC_JOBS_DIR.iterdir() if p.is_dir() and HEX32.fullmatch(p.name)]
+        dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for idx, d in enumerate(dirs):
+            if d.name in (keep_job_id, active_id):
+                continue
+            age = now - d.stat().st_mtime
+            if idx >= _MAX_RETAINED_JOBS or age > _JOB_TTL_SEC:
+                shutil.rmtree(d, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def _cleanup_job_intermediates(box: Path) -> None:
+    """Remove bulky intermediate files after synced.mp4 is finalized."""
+    for name in ("source.mp4", "source_audio.bin", "input_norm.mp4", "audio_16k.wav", "latentsync_raw.mp4", "restored.mp4"):
+        try:
+            (box / name).unlink(missing_ok=True)
+        except Exception:
+            pass
+    for sub in ("musetalk_out", "codeformer_out"):
+        shutil.rmtree(box / sub, ignore_errors=True)
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
@@ -140,15 +183,41 @@ def _ensure_musetalk_installed(report: Callable[[str], None]) -> Path:
                 ["git", "clone", "--depth", "1", "https://github.com/TMElyralab/MuseTalk.git", str(MUSETALK_DIR)],
                 check=True,
             )
-        subprocess.run(
-            [
-                sys.executable, "-m", "pip", "install", "-q",
-                "diffusers>=0.30.2", "accelerate", "transformers", "einops", "omegaconf",
-                "ffmpeg-python", "moviepy", "imageio", "imageio-ffmpeg", "librosa", "scipy",
-                "opencv-python-headless", "face-alignment", "huggingface_hub", "tqdm", "pyyaml",
-            ],
+
+    mt_pkgs = [
+        ("diffusers", "diffusers>=0.30.2,<0.37.0"),
+        ("accelerate", "accelerate"),
+        ("transformers", "transformers>=4.51.0,<4.58.0"),
+        ("einops", "einops"),
+        ("omegaconf", "omegaconf"),
+        ("ffmpeg", "ffmpeg-python"),
+        ("moviepy", "moviepy"),
+        ("imageio", "imageio"),
+        ("imageio_ffmpeg", "imageio-ffmpeg"),
+        ("librosa", "librosa"),
+        ("scipy", "scipy"),
+        ("cv2", "opencv-python-headless"),
+        ("face_alignment", "face-alignment"),
+        ("huggingface_hub", "huggingface-hub>=0.34.0,<1.0"),
+        ("tqdm", "tqdm"),
+        ("yaml", "pyyaml"),
+    ]
+    missing = [spec for mod, spec in mt_pkgs if importlib.util.find_spec(mod) is None]
+    if missing:
+        report(f"กำลังติดตั้งแพ็กเกจเสริมสำหรับ MuseTalk v1.5 ({len(missing)} ตัว)...")
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "--prefer-binary", *missing],
+            capture_output=True,
+            text=True,
             check=False,
         )
+        if proc.returncode != 0:
+            raise RuntimeError(f"MuseTalk pip install failed ({missing}): {(proc.stderr or proc.stdout)[-400:]}")
+    try:
+        from colab_lipsync_pro import ensure_diffusers_compat
+        ensure_diffusers_compat(report)
+    except ImportError:
+        pass
 
     # Patch MuseTalk preprocessing.py to use face_alignment (Python 3.13 compatible, zero mmcv/mmpose).
     prep_py = MUSETALK_DIR / "musetalk" / "utils" / "preprocessing.py"
@@ -315,6 +384,7 @@ def _run_musetalk_job(job: dict[str, Any], box: Path, report: Callable[[str], No
         check=True,
     )
     tmp_mp4.replace(final_mp4)
+    _cleanup_job_intermediates(box)
     return final_mp4
 
 
@@ -333,7 +403,9 @@ def _worker_loop() -> None:
                     _CURRENT.update(job=job_id, phase="running", detail=msg)
                 print(f"[musetalk] {msg}", flush=True)
 
-            out_mp4 = _run_musetalk_job(job, box, report)
+            lock_ctx = _GPU_LOCK if _GPU_LOCK is not None else nullcontext()
+            with lock_ctx:
+                out_mp4 = _run_musetalk_job(job, box, report)
             elapsed = round(time.time() - started, 2)
             done_eng = "latentsync" if str(job.get("engine") or "").lower() == "latentsync" else "musetalk_1.5"
             _write_json(
@@ -379,20 +451,28 @@ class LipSyncPayload(BaseModel):
     papercut_mode: bool = False
 
 
-def build_lipsync_router(verify_token: Callable[..., Any], release_gpu_cb: Callable[[str], None] | None = None) -> APIRouter:
+def build_lipsync_router(
+    verify_token: Callable[..., Any],
+    release_gpu_cb: Callable[[str], None] | None = None,
+    gpu_lock: Any = None,
+) -> APIRouter:
     """Create FastAPI router exposing /v1/lipsync endpoints protected by verify_token."""
-    global _RELEASE_GPU_CB
+    global _RELEASE_GPU_CB, _GPU_LOCK
     _RELEASE_GPU_CB = release_gpu_cb
+    _GPU_LOCK = gpu_lock
     router = APIRouter(prefix="/v1/lipsync", tags=["lipsync"])
 
     @router.post("", dependencies=[Depends(verify_token)])
     def submit_lipsync(payload: LipSyncPayload) -> dict[str, Any]:
+        vid_bytes = _decode_b64_or_400(payload.video_b64, "video_b64")
+        aud_bytes = _decode_b64_or_400(payload.audio_b64, "audio_b64")
         _ensure_worker()
         job_id = uuid.uuid4().hex
+        _prune_old_jobs(keep_job_id=job_id)
         box = LIPSYNC_JOBS_DIR / job_id
         box.mkdir(parents=True, exist_ok=True)
-        (box / "source.mp4").write_bytes(base64.b64decode(payload.video_b64))
-        (box / "source_audio.bin").write_bytes(base64.b64decode(payload.audio_b64))
+        (box / "source.mp4").write_bytes(vid_bytes)
+        (box / "source_audio.bin").write_bytes(aud_bytes)
         eng = (payload.engine or "musetalk").strip().lower()
         meta = {
             "id": job_id, "engine": eng, "restore_face": bool(payload.restore_face),

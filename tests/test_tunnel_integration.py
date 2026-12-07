@@ -234,7 +234,7 @@ class H3TunnelIntegrationTests(unittest.TestCase):
             ast.parse("\n".join(py_lines), filename=f"unified_cell_{idx}.py")
             if "SERVER_CODE = r'''" in src:
                 ns: dict = {}
-                exec("\n".join(py_lines).split("Path('/content/bdub_colab_server.py')")[0], ns)
+                exec("\n".join(py_lines).split("(WORKER_ROOT / 'bdub_colab_server.py')")[0], ns)
                 ast.parse(ns["H3_ROUTES"], filename="h3_tunnel_routes.py")
                 ast.parse(ns["SERVER_CODE"], filename="bdub_colab_server.py")
 

@@ -10,6 +10,7 @@ T4_MAX_SECONDS = 5
 FPS = 24
 ASPECTS = {"16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1)}
 ASSET_PATH = re.compile(r"assets/[a-f0-9]{64}\.png")
+AUDIO_PATH = re.compile(r"audio/[a-f0-9]{64}\.(?:wav|mp3|flac)")
 CORE = "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/e5eb578a89295337b8ff433a035929ce0279e0b6/"
 CHECKPOINT = "redcraftMinimaxH3REDMIX_h3A2AREDMinimax.safetensors"
 ENCODER = "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors"
@@ -40,9 +41,11 @@ def gpu_profile(name):
     gpu = name.strip().upper()
     if gpu in ("T4", "TESLA T4", "NVIDIA T4", "NVIDIA TESLA T4"):
         return "t4"
-    if gpu in ("L4", "NVIDIA L4"):
+    if gpu in ("L4", "NVIDIA L4") or any(
+        k in gpu for k in ("5090", "5080", "4090", "4080", "A100", "H100", "H200", "B200", "L40", "A6000", "A5000", "A40", "V100", "RTX 6000")
+    ):
         return "l4"
-    raise ValueError(f"เลือก NVIDIA L4 หรือ T4 (พบ {name.strip() or 'ไม่พบ GPU'})")
+    raise ValueError(f"เลือก NVIDIA L4, T4 หรือ GPU >= 24GB เช่น RTX 5090/4090/A100/H100 (พบ {name.strip() or 'ไม่พบ GPU'})")
 
 
 def checksum(path):
@@ -54,14 +57,25 @@ def checksum(path):
 
 
 def media_paths(raw):
-    refs = raw["references"]
+    refs = raw.get("references") or []
     if not isinstance(refs, list) or [r["picture"] for r in refs] != list(range(1, len(refs)+1)):
         raise ValueError("Invalid reference order")
+    if not refs and not raw.get("first_frame"):
+        raise ValueError("I2V mode requires first_frame when references is empty")
     paths = [r["image"] for r in refs]
-    if raw["first_frame"]:
+    if raw.get("first_frame"):
         paths.append(raw["first_frame"])
+    if raw.get("last_frame"):
+        paths.append(raw["last_frame"])
     if not paths or not all(isinstance(p, str) and ASSET_PATH.fullmatch(p) for p in paths):
         raise ValueError("Invalid shot image")
+    audio_refs = raw.get("audio_refs") or []
+    if not isinstance(audio_refs, list) or len(audio_refs) > 2:
+        raise ValueError("Invalid audio_refs (max 2)")
+    for ap in audio_refs:
+        if not isinstance(ap, str) or not AUDIO_PATH.fullmatch(ap):
+            raise ValueError(f"Invalid audio reference: {ap}")
+        paths.append(ap)
     return list(dict.fromkeys(paths))
 
 
@@ -102,19 +116,30 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
     vae = add("video_vae", "VAELoader", vae_name=VIDEO_VAE)
     av = add("audio_vae", "VAELoader", vae_name=AUDIO_VAE)
     inputs = dict(clip=clip, prompt=raw["prompt"], width=w, height=h, length=frames, vae=vae)
-    first = raw["first_frame"]
+    first = raw.get("first_frame")
+    last = raw.get("last_frame")
     if first:
         opening = add("opening", "LoadImage", image=Path(first).name)
-    if raw["references"]:
+    if last:
+        closing = add("closing", "LoadImage", image=Path(last).name)
+    if raw.get("references"):
         inputs.update(audio_vae=av, ref_image_size="match")
         for i,r in enumerate(raw["references"]):
             inputs[f"ref_images.ref_image_{i}"] = add(f"picture{i+1}", "LoadImage", image=Path(r["image"]).name)
+        for i, ap in enumerate((raw.get("audio_refs") or [])[:2]):
+            inputs[f"ref_audios.ref_audio_{i}"] = add(f"audio{i+1}", "LoadAudio", audio=Path(ap).name)
         positive = add("condition", "MiniMaxH3ReferenceToVideo", **inputs)
         if first:
             positive = add("keyframe", "MiniMaxH3AddGuide", positive=positive, latent=["condition",1],
                            frame_idx=0, vae=vae, image=opening)
+        if last:
+            positive = add("endframe", "MiniMaxH3AddGuide", positive=positive, latent=["condition",1],
+                           frame_idx=max(1, frames - 1), vae=vae, image=closing)
     else:
         positive = add("condition", "MiniMaxH3ImageToVideo", first_frame=opening, **inputs)
+        if last:
+            positive = add("endframe", "MiniMaxH3AddGuide", positive=positive, latent=["condition",1],
+                           frame_idx=max(1, frames - 1), vae=vae, image=closing)
     guide = add("guider", "BasicGuider", model=shifted, conditioning=positive)
     noise = add("noise", "RandomNoise", noise_seed=seed)
     sampler = add("sampler", "KSamplerSelect", sampler_name="euler")

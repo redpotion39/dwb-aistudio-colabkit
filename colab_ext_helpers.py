@@ -17,18 +17,20 @@ import numpy as np
 _ROFORMER_SEP: Any = None
 _INDEXTTS_MODEL: Any = None
 _VOXCPM_MODEL: Any = None
+_VOXCPM_LOADED_KEY: tuple[str, str] | None = None
 _WHISPERX_MODEL: Any = None
 
 
 def clear_ext_models(keep: str = "") -> None:
     """Release heavy optional Colab GPU models before loading another heavy model on T4."""
-    global _ROFORMER_SEP, _INDEXTTS_MODEL, _VOXCPM_MODEL, _WHISPERX_MODEL
+    global _ROFORMER_SEP, _INDEXTTS_MODEL, _VOXCPM_MODEL, _VOXCPM_LOADED_KEY, _WHISPERX_MODEL
     if keep != "roformer" and _ROFORMER_SEP is not None:
         _ROFORMER_SEP = None
     if keep != "indextts2" and _INDEXTTS_MODEL is not None:
         _INDEXTTS_MODEL = None
     if keep != "voxcpm2" and _VOXCPM_MODEL is not None:
         _VOXCPM_MODEL = None
+        _VOXCPM_LOADED_KEY = None
     if keep != "whisperx" and _WHISPERX_MODEL is not None:
         _WHISPERX_MODEL = None
     gc.collect()
@@ -69,7 +71,8 @@ def run_roformer_stems(
         release_gpu_cb("roformer")
     from audio_separator.separator import Separator
 
-    model_dir = Path("/content/models/roformer")
+    _wroot = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
+    model_dir = _wroot / "models" / "roformer"
     model_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="colab_roformer_") as td:
         tmp = Path(td)
@@ -83,6 +86,8 @@ def run_roformer_stems(
         else:
             _ROFORMER_SEP.output_dir = str(out_dir)
         outputs = [Path(p) if Path(p).is_absolute() else (out_dir / p) for p in _ROFORMER_SEP.separate(str(inp))]
+        if not outputs:
+            raise RuntimeError("BS-RoFormer returned no separated stem files")
         inst_p = next((p for p in outputs if "instrumental" in p.name.lower() or "no_vocals" in p.name.lower()), outputs[0])
         voc_p = next((p for p in outputs if "vocal" in p.name.lower() and p != inst_p), outputs[-1])
 
@@ -127,7 +132,8 @@ def run_indextts2_tts(
     if release_gpu_cb is not None:
         release_gpu_cb("indextts2")
 
-    idx_dir = Path(os.environ.get("INDEXTTS_DIR", "/content/index-tts"))
+    _wroot = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
+    idx_dir = Path(os.environ.get("INDEXTTS_DIR", str(_wroot / "index-tts")))
     if _INDEXTTS_MODEL is None:
         if not idx_dir.is_dir():
             subprocess.run(["git", "clone", "--depth", "1", "https://github.com/index-tts/index-tts.git", str(idx_dir)], check=True)
@@ -182,23 +188,35 @@ def run_voxcpm2_tts(
     release_gpu_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Lazy-install/load OpenBMB VoxCPM2 (48kHz, Thai+30 langs, Voice Design & Cloning) on Colab GPU."""
-    global _VOXCPM_MODEL
+    global _VOXCPM_MODEL, _VOXCPM_LOADED_KEY
     import soundfile as sf
 
     if release_gpu_cb is not None:
         release_gpu_cb("voxcpm2")
-    if _VOXCPM_MODEL is None:
+    model_id = os.environ.get("VOXCPM_MODEL_ID", "openbmb/VoxCPM2").strip() or "openbmb/VoxCPM2"
+    eff_lora = (voxcpm_lora_path or os.environ.get("VOXCPM_LORA_PATH") or "").strip()
+    target_key = (model_id, eff_lora)
+    if _VOXCPM_MODEL is None or _VOXCPM_LOADED_KEY != target_key:
+        if _VOXCPM_MODEL is not None:
+            _VOXCPM_MODEL = None
+            _VOXCPM_LOADED_KEY = None
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
         try:
             from voxcpm import VoxCPM  # type: ignore[import-not-found]
         except ImportError:
             subprocess.run([sys.executable, "-m", "pip", "install", "-q", "voxcpm"], check=True)
             from voxcpm import VoxCPM  # type: ignore[import-not-found]
-        model_id = os.environ.get("VOXCPM_MODEL_ID", "openbmb/VoxCPM2").strip() or "openbmb/VoxCPM2"
         load_kw: dict[str, Any] = {"load_denoiser": False, "device": "auto"}
-        eff_lora = (voxcpm_lora_path or os.environ.get("VOXCPM_LORA_PATH") or "").strip()
         if eff_lora:
             load_kw["lora_weights_path"] = eff_lora
         _VOXCPM_MODEL = VoxCPM.from_pretrained(model_id, **load_kw)
+        _VOXCPM_LOADED_KEY = target_key
 
     with tempfile.TemporaryDirectory(prefix="colab_voxcpm2_") as td:
         tmp = Path(td)

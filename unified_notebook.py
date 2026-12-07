@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 H3_ROUTES_CODE = r'''import base64
+import binascii
 import hashlib
 import json
 import os
@@ -17,23 +18,32 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-sys.path.insert(0, "/content/dwbkit")
+_WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
+sys.path.insert(0, str(_WORKER_ROOT / "dwbkit"))
 
 JOBS_DIR = Path("/tmp/h3_tunnel_jobs")
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
-SAFE_REL = re.compile(r"^(?:assets/[a-f0-9]{64}\.png|source\.mp4)$")
+SAFE_REL = re.compile(r"^(?:assets/[a-f0-9]{64}\.png|audio/[a-f0-9]{64}\.(?:wav|mp3|flac)|source\.mp4)$")
 HEX32 = re.compile(r"^[a-f0-9]{32}$")
 
 _Q: queue.Queue[str] = queue.Queue()
 _STATE_LOCK = threading.Lock()
 _WORKER_STARTED = False
 _CURRENT = {"job": None, "detail": "", "phase": "ready"}
+_RELEASE_GPU_CB = None
+_GPU_LOCK = None
+_COMFY_PROC = None
+_COMFY_LOADED = None
+_MAX_RETAINED_H3_JOBS = 6
+_H3_JOB_TTL_SEC = 3600.0
 
 
 def _sha256_bytes(raw: bytes) -> str:
@@ -49,9 +59,43 @@ def _sha256_file(path: Path) -> str:
 
 
 def _write_json(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(".part")
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
+
+
+def _prune_h3_jobs(keep_job_id: str | None = None) -> None:
+    try:
+        with _STATE_LOCK:
+            active_id = _CURRENT.get("job")
+        now = time.time()
+        dirs = [p for p in JOBS_DIR.iterdir() if p.is_dir() and HEX32.fullmatch(p.name)]
+        dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for idx, d in enumerate(dirs):
+            if d.name in (keep_job_id, active_id):
+                continue
+            if idx >= _MAX_RETAINED_H3_JOBS or (now - d.stat().st_mtime) > _H3_JOB_TTL_SEC:
+                shutil.rmtree(d, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def release_h3_comfy() -> None:
+    """Terminate idle H3 ComfyUI child process so non-H3 GPU workloads reclaim VRAM."""
+    global _COMFY_PROC, _COMFY_LOADED
+    with _STATE_LOCK:
+        proc = _COMFY_PROC
+        _COMFY_PROC = None
+        _COMFY_LOADED = None
+    if proc is not None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 def detect_h3_profile() -> tuple[bool, str | None, bool, str]:
@@ -78,8 +122,20 @@ def h3_health_fields() -> dict:
     ok, prof, upscale, _ = detect_h3_profile()
     with _STATE_LOCK:
         cur = dict(_CURRENT)
+    ltx_ok = False
+    recipes: list[str] = []
+    if ok:
+        recipes = ["redcraft_redmix_8-t4-preview-v1"] if prof == "t4" else ["redcraft_redmix_8-native-v1", "relay_vsr_2x"]
+        try:
+            import ltx25_recipe
+            ltx_ok = True
+            recipes.extend(list(ltx25_recipe.LTX25_RECIPES))
+        except Exception:
+            ltx_ok = False
     return {
         "h3_supported": ok,
+        "ltx25_supported": ltx_ok,
+        "recipes": recipes,
         "h3_gpu": prof,
         "h3_upscale": upscale,
         "h3_phase": cur["phase"],
@@ -89,12 +145,17 @@ def h3_health_fields() -> dict:
 
 
 def _worker_loop() -> None:
+    global _COMFY_PROC, _COMFY_LOADED
     import live_recipe
     import live_worker
     import relay
+    try:
+        import ltx25_recipe
+        import ltx25_worker
+    except Exception:
+        ltx25_recipe = None
+        ltx25_worker = None
 
-    proc = None
-    loaded = None
     while True:
         job_id = _Q.get()
         box = JOBS_DIR / job_id
@@ -103,12 +164,20 @@ def _worker_loop() -> None:
             job = json.loads((box / "request.json").read_text(encoding="utf-8"))
             ok, gpu, _, hw_desc = detect_h3_profile()
             if not ok or not gpu:
-                raise RuntimeError(f"H3 ต้องการ NVIDIA T4 หรือ L4 (พบ {hw_desc})")
+                raise RuntimeError(f"H3/LTX-2.5 ต้องการ NVIDIA GPU (พบ {hw_desc})")
             recipe = job["recipe"]
+            is_ltx = bool(ltx25_recipe is not None and recipe in ltx25_recipe.LTX25_RECIPES)
             supported = (live_recipe.T4_RECIPE,) if gpu == "t4" else (live_recipe.RECIPE, relay.RECIPE)
-            if recipe not in supported:
-                raise RuntimeError("เทคนี้ใช้ workflow คนละ GPU กับ Colab runtime ปัจจุบัน")
-            label = {relay.RECIPE: "RelayVSR 2×", live_recipe.T4_RECIPE: "RedCraft H3 · T4", live_recipe.RECIPE: "RedCraft H3"}[recipe]
+            if not is_ltx and recipe not in supported:
+                raise RuntimeError("เทคนี้ใช้ workflow คนละ GPU กับ runtime ปัจจุบัน")
+            label_map = {
+                relay.RECIPE: "RelayVSR 2×",
+                live_recipe.T4_RECIPE: "RedCraft H3 · T4",
+                live_recipe.RECIPE: "RedCraft H3",
+                "ltx25-msr-fast-v1": "LTX-2.5 MSR Fast",
+                "ltx25-msr-hq-v1": "LTX-2.5 MSR HQ",
+            }
+            label = label_map.get(recipe, recipe)
             started_at = time.time()
             st = {"id": job_id, "status": "running", "phase": "rendering", "gpu": gpu, "started_at": started_at, "detail": f"เตรียม {label}"}
             _write_json(st_path, st)
@@ -122,32 +191,61 @@ def _worker_loop() -> None:
                     _CURRENT.update(job=job_id, phase="rendering", detail=msg)
                 print(f"[h3] {msg}", flush=True)
 
-            before = time.monotonic()
-            if loaded != recipe:
-                report(f"เตรียม {label} · {job.get('shot', '')}")
-                if proc is not None:
-                    proc.terminate()
-                    proc.wait(timeout=60)
-                    proc = None
-                live_worker.install_comfy(recipe)
-                proc = live_worker.setup(lambda d: report(f"{label} · {d}"), recipe)
-                loaded = recipe
-            run_start = time.monotonic()
-            prep_sec = round(run_start - before, 2)
-            if recipe == relay.RECIPE:
-                movie = relay.upscale(job, box, live_worker.COMFY, live_worker.run_graph, report)
-            else:
-                report(f"กำลังสร้างวิดีโอ H3 · {job.get('shot', '')}")
-                movie = live_worker.render(job, box)
-            proc_sec = round(time.monotonic() - run_start, 2)
+            lock_ctx = _GPU_LOCK if _GPU_LOCK is not None else nullcontext()
+            with lock_ctx:
+                if _RELEASE_GPU_CB is not None:
+                    _RELEASE_GPU_CB("h3")
+                before = time.monotonic()
+                with _STATE_LOCK:
+                    cur_proc = _COMFY_PROC
+                    cur_loaded = _COMFY_LOADED
+                target_slot = "ltx25" if is_ltx else recipe
+                if cur_loaded != target_slot or (cur_proc is not None and cur_proc.poll() is not None):
+                    report(f"เตรียม {label} · {job.get('shot', '')}")
+                    if cur_proc is not None:
+                        try:
+                            cur_proc.terminate()
+                            cur_proc.wait(timeout=60)
+                        except Exception:
+                            try:
+                                cur_proc.kill()
+                            except Exception:
+                                pass
+                    if is_ltx:
+                        ltx_tier = ltx25_recipe.gpu_profile(hw_desc)
+                        ltx25_worker.ensure_ltx25_setup(progress_cb=lambda d: report(f"{label} · {d}"))
+                        new_proc = ltx25_worker.start_comfy(ltx_tier, lambda d: report(f"{label} · {d}"))
+                    else:
+                        live_worker.install_comfy(recipe)
+                        new_proc = live_worker.setup(lambda d: report(f"{label} · {d}"), recipe)
+                    with _STATE_LOCK:
+                        _COMFY_PROC = new_proc
+                        _COMFY_LOADED = target_slot
+                run_start = time.monotonic()
+                prep_sec = round(run_start - before, 2)
+                if is_ltx:
+                    report(f"กำลังสร้างวิดีโอ LTX-2.5 · {job.get('shot', '')}")
+                    movie = ltx25_worker.render_job(job, box, ltx25_recipe.gpu_profile(hw_desc))
+                elif recipe == relay.RECIPE:
+                    movie = relay.upscale(job, box, live_worker.COMFY, live_worker.run_graph, report)
+                else:
+                    report(f"กำลังสร้างวิดีโอ H3 · {job.get('shot', '')}")
+                    movie = live_worker.render(job, box)
+                proc_sec = round(time.monotonic() - run_start, 2)
             probe = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(movie)])
             streams = [s["codec_type"] for s in json.loads(probe)["streams"]]
             if not {"audio", "video"}.issubset(streams):
-                raise ValueError("MP4 ขาดภาพหรือเสียงจาก H3")
+                raise ValueError("MP4 ขาดภาพหรือเสียงจากวิดีโอ")
             part = box / "movie.mp4.part"
             shutil.copyfile(movie, part)
             out_mp4 = box / "movie.mp4"
             part.replace(out_mp4)
+            try:
+                mirror_dir = _WORKER_ROOT / "outputs" / "videos"
+                mirror_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(out_mp4, mirror_dir / f"{job.get('shot') or job_id[:8]}_{job_id[:6]}.mp4")
+            except Exception:
+                pass
             _write_json(st_path, {
                 "id": job_id, "status": "done", "phase": "done", "gpu": gpu, "started_at": started_at,
                 "prepare_seconds": prep_sec, "process_seconds": proc_sec, "render_seconds": proc_sec,
@@ -184,13 +282,17 @@ class H3JobBody(BaseModel):
     files: dict[str, str] = Field(default_factory=dict)
 
 
-def build_h3_router(verify_token) -> APIRouter:
+def build_h3_router(verify_token, release_gpu_cb=None, gpu_lock=None) -> APIRouter:
+    global _RELEASE_GPU_CB, _GPU_LOCK
+    _RELEASE_GPU_CB = release_gpu_cb
+    _GPU_LOCK = gpu_lock
     router = APIRouter(prefix="/v1/h3", dependencies=[Depends(verify_token)])
 
     @router.post("/jobs")
     def submit_h3_job(body: H3JobBody):
         if not HEX32.fullmatch(body.id):
             raise HTTPException(status_code=400, detail="Invalid 32-hex job id")
+        _prune_h3_jobs(keep_job_id=body.id)
         box = JOBS_DIR / body.id
         st_path = box / "status.json"
         if st_path.is_file():
@@ -199,10 +301,13 @@ def build_h3_router(verify_token) -> APIRouter:
         for rel, b64 in body.files.items():
             if not SAFE_REL.fullmatch(rel):
                 raise HTTPException(status_code=400, detail=f"Invalid asset path: {rel}")
-            raw = base64.b64decode(b64, validate=True)
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid base64 for {rel}: {exc}") from exc
             dest = box / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if rel.startswith("assets/") and _sha256_bytes(raw) != dest.stem:
+            if (rel.startswith("assets/") or rel.startswith("audio/")) and _sha256_bytes(raw) != dest.stem:
                 raise HTTPException(status_code=400, detail=f"Checksum mismatch for {rel}")
             if rel == "source.mp4" and body.source_sha256 and _sha256_bytes(raw) != body.source_sha256:
                 raise HTTPException(status_code=400, detail="Source MP4 checksum mismatch")
@@ -237,7 +342,9 @@ def build_h3_router(verify_token) -> APIRouter:
 '''
 
 UNIFIED_SERVER_CODE = r'''import base64
+import binascii
 import hashlib
+import importlib.util
 import io
 import os
 import re
@@ -245,6 +352,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import wave
 from pathlib import Path
 
@@ -288,27 +396,61 @@ except ImportError:
         return {"bgm_gen_supported": False, "sfx_supported": False, "foley_supported": False, "enhance_supported": False}
 
 try:
-    from h3_tunnel_routes import build_h3_router, h3_health_fields
+    from h3_tunnel_routes import build_h3_router, h3_health_fields, release_h3_comfy
 except ImportError:
     build_h3_router = None
 
     def h3_health_fields() -> dict:
         return {"h3_supported": False}
 
+    def release_h3_comfy() -> None:
+        return None
+
+try:
+    from colab_image_routes import build_image_router, image_health_fields, release_qwen_comfy
+except ImportError:
+    build_image_router = None
+
+    def image_health_fields() -> dict:
+        return {"qwen_image_supported": False, "qwen_edit_supported": False}
+
+    def release_qwen_comfy() -> None:
+        return None
+
+try:
+    from colab_dashboard_routes import build_dashboard_router, dashboard_health_fields
+except ImportError:
+    build_dashboard_router = None
+
+    def dashboard_health_fields() -> dict:
+        return {"dashboard_supported": False}
+
 API_TOKEN = os.environ.get("BDUB_API_TOKEN", "").strip()
 REF_DIR = Path("/tmp/bdub_refs")
 REF_DIR.mkdir(parents=True, exist_ok=True)
 _ASR_MODEL, _STEM_SESSION, _STEM_CFG = None, None, None
+_GPU_LOCK = threading.RLock()
+
+
+def _decode_b64_or_400(raw_b64: str, field_name: str) -> bytes:
+    try:
+        return base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 in {field_name}: {exc}") from exc
 
 
 def _release_gpu_models(keep: str = "") -> None:
-    """Evict competing GPU models before loading heavy T4 workloads (MuseTalk/VoxCPM2/IndexTTS-2/RoFormer/WhisperX)."""
+    """Evict competing GPU models before loading heavy T4 workloads (MuseTalk/VoxCPM2/IndexTTS-2/RoFormer/WhisperX/H3)."""
     global _ASR_MODEL, _STEM_SESSION
     import gc
     if keep != "asr":
         _ASR_MODEL = None
     if keep != "mdx":
         _STEM_SESSION = None
+    if keep != "h3":
+        release_h3_comfy()
+    if keep != "qwen_image":
+        release_qwen_comfy()
     clear_ext_models(keep=keep)
     gc.collect()
     try:
@@ -581,86 +723,95 @@ class StemsBody(BaseModel):
     engine: str = "auto"
 
 
-app = FastAPI(title="bdub + H3 Unified Colab Worker")
+app = FastAPI(title="bdub + H3 + LTX-2.5 + Qwen Image Unified Worker")
 if build_h3_router is not None:
-    app.include_router(build_h3_router(verify_token))
+    app.include_router(build_h3_router(verify_token, _release_gpu_models, _GPU_LOCK))
+if build_image_router is not None:
+    app.include_router(build_image_router(verify_token, _release_gpu_models, _GPU_LOCK))
 if build_lipsync_router is not None:
-    app.include_router(build_lipsync_router(verify_token, _release_gpu_models))
+    app.include_router(build_lipsync_router(verify_token, _release_gpu_models, _GPU_LOCK))
 if build_media_router is not None:
-    app.include_router(build_media_router(verify_token, _release_gpu_models))
+    app.include_router(build_media_router(verify_token, _release_gpu_models, _GPU_LOCK))
+if build_dashboard_router is not None:
+    app.include_router(build_dashboard_router(verify_token))
 
 
 @app.get("/health")
 def health():
     dev, hw = detect_hardware()
+    roformer_ok = importlib.util.find_spec("audio_separator") is not None
+    whisperx_ok = importlib.util.find_spec("whisperx") is not None
     return {
-        "status": "ok", "worker_version": "v2.3.0", "tts_provider": "voxcpm2", "asr_provider": "faster_whisper",
+        "status": "ok", "worker_version": "v2.4.0", "tts_provider": "voxcpm2", "asr_provider": "faster_whisper",
         "indextts2_supported": True, "voxcpm2_supported": True, "stems_supported": True,
-        "roformer_supported": True, "whisperx_supported": True,
+        "roformer_supported": roformer_ok, "whisperx_supported": whisperx_ok,
         "device": dev, "gpu": hw, "auth_required": bool(API_TOKEN),
-        **h3_health_fields(), **lipsync_health_fields(), **media_health_fields(),
+        **h3_health_fields(), **image_health_fields(), **lipsync_health_fields(),
+        **media_health_fields(), **dashboard_health_fields(),
     }
 
 
 @app.post("/v1/tts", dependencies=[Depends(verify_token)])
 def tts_endpoint(body: TTSBody):
     eng = (body.engine or "voxcpm2").strip().lower()
-    if eng == "indextts2":
-        return run_indextts2_tts(
+    with _GPU_LOCK:
+        if eng == "indextts2":
+            return run_indextts2_tts(
+                text=body.text,
+                ref_audio_b64=body.ref_audio_b64,
+                emo_audio_b64=body.emo_audio_b64,
+                emo_vector=body.emo_vector,
+                emo_text=body.emo_text,
+                target_duration_sec=body.target_duration_sec,
+                release_gpu_cb=_release_gpu_models,
+            )
+        return run_voxcpm2_tts(
             text=body.text,
             ref_audio_b64=body.ref_audio_b64,
-            emo_audio_b64=body.emo_audio_b64,
-            emo_vector=body.emo_vector,
-            emo_text=body.emo_text,
-            target_duration_sec=body.target_duration_sec,
+            ref_text=body.ref_text,
+            voxcpm_cfg=body.voxcpm_cfg if body.voxcpm_cfg is not None else body.cfg,
+            voxcpm_steps=body.voxcpm_steps if body.voxcpm_steps is not None else 10,
+            voxcpm_instruct=body.voxcpm_instruct,
+            voxcpm_lora_path=body.voxcpm_lora_path,
             release_gpu_cb=_release_gpu_models,
         )
-    return run_voxcpm2_tts(
-        text=body.text,
-        ref_audio_b64=body.ref_audio_b64,
-        ref_text=body.ref_text,
-        voxcpm_cfg=body.voxcpm_cfg if body.voxcpm_cfg is not None else body.cfg,
-        voxcpm_steps=body.voxcpm_steps if body.voxcpm_steps is not None else 10,
-        voxcpm_instruct=body.voxcpm_instruct,
-        voxcpm_lora_path=body.voxcpm_lora_path,
-        release_gpu_cb=_release_gpu_models,
-    )
 
 
 @app.post("/v1/asr", dependencies=[Depends(verify_token)])
 def asr_endpoint(body: ASRBody):
-    audio_bytes = base64.b64decode(body.audio_b64)
-    if body.diarize:
-        try:
-            wx = run_whisperx_asr(
-                audio_bytes,
-                filename=body.filename,
-                language=body.language,
-                diarize=True,
-                min_speakers=body.min_speakers,
-                max_speakers=body.max_speakers,
-                release_gpu_cb=_release_gpu_models,
-            )
-            cer = compute_cer(body.expected_text, wx["text"]) if body.expected_text is not None else None
-            decision = None if cer is None else ("keep_native" if wx["text"] and cer <= 0.18 else "dub_recommended")
-            return {**wx, "cer": cer, "decision": decision}
-        except Exception as exc:
-            print(f"[warn] whisperx fallback to faster-whisper: {exc}", flush=True)
-    suffix = Path(body.filename).suffix or ".wav"
-    with tempfile.TemporaryDirectory() as td:
-        inp = Path(td) / f"in{suffix}"
-        inp.write_bytes(audio_bytes)
-        seg_iter, info = _transcribe_safe(_decode_16k_mono_f32(inp), language=body.language or None, beam_size=5, word_timestamps=True, vad_filter=True)
-        segments, word_timings, texts = [], [], []
-        for seg in seg_iter:
-            t = (seg.text or "").strip()
-            if t:
-                texts.append(t)
-                segments.append({"text": t, "start": round(float(seg.start), 3), "end": round(float(seg.end), 3)})
-            for w in getattr(seg, "words", None) or []:
-                wt = (w.word or "").strip()
-                if wt:
-                    word_timings.append({"text": wt, "start": round(float(w.start), 3), "end": round(max(float(w.start) + 0.02, float(w.end)), 3)})
+    audio_bytes = _decode_b64_or_400(body.audio_b64, "audio_b64")
+    with _GPU_LOCK:
+        if body.diarize:
+            try:
+                wx = run_whisperx_asr(
+                    audio_bytes,
+                    filename=body.filename,
+                    language=body.language,
+                    diarize=True,
+                    min_speakers=body.min_speakers,
+                    max_speakers=body.max_speakers,
+                    release_gpu_cb=_release_gpu_models,
+                )
+                cer = compute_cer(body.expected_text, wx["text"]) if body.expected_text is not None else None
+                decision = None if cer is None else ("keep_native" if wx["text"] and cer <= 0.18 else "dub_recommended")
+                return {**wx, "cer": cer, "decision": decision}
+            except Exception as exc:
+                print(f"[warn] whisperx fallback to faster-whisper: {exc}", flush=True)
+        suffix = Path(body.filename).suffix or ".wav"
+        with tempfile.TemporaryDirectory() as td:
+            inp = Path(td) / f"in{suffix}"
+            inp.write_bytes(audio_bytes)
+            seg_iter, info = _transcribe_safe(_decode_16k_mono_f32(inp), language=body.language or None, beam_size=5, word_timestamps=True, vad_filter=True)
+            segments, word_timings, texts = [], [], []
+            for seg in seg_iter:
+                t = (seg.text or "").strip()
+                if t:
+                    texts.append(t)
+                    segments.append({"text": t, "start": round(float(seg.start), 3), "end": round(float(seg.end), 3)})
+                for w in getattr(seg, "words", None) or []:
+                    wt = (w.word or "").strip()
+                    if wt:
+                        word_timings.append({"text": wt, "start": round(float(w.start), 3), "end": round(max(float(w.start) + 0.02, float(w.end)), 3)})
     full_text = " ".join(texts).strip()
     cer = compute_cer(body.expected_text, full_text) if body.expected_text is not None else None
     decision = None if cer is None else ("keep_native" if full_text and cer <= 0.18 else "dub_recommended")
@@ -669,20 +820,23 @@ def asr_endpoint(body: ASRBody):
 
 @app.post("/v1/stems", dependencies=[Depends(verify_token)])
 def stems_endpoint(body: StemsBody):
-    raw_bytes = base64.b64decode(body.audio_b64)
+    raw_bytes = _decode_b64_or_400(body.audio_b64, "audio_b64")
     eng = (body.engine or "auto").strip().lower()
-    if eng in ("auto", "roformer"):
-        try:
-            return run_roformer_stems(raw_bytes, body.filename, release_gpu_cb=_release_gpu_models)
-        except Exception as exc:
-            if eng == "roformer":
-                raise HTTPException(status_code=500, detail=f"BS-RoFormer failed: {exc}") from exc
-            print(f"[warn] roformer fallback to mdx: {exc}", flush=True)
-    return _run_mdx_stems(raw_bytes, body.filename)
+    with _GPU_LOCK:
+        if eng in ("auto", "roformer"):
+            try:
+                return run_roformer_stems(raw_bytes, body.filename, release_gpu_cb=_release_gpu_models)
+            except Exception as exc:
+                if eng == "roformer":
+                    raise HTTPException(status_code=500, detail=f"BS-RoFormer failed: {exc}") from exc
+                print(f"[warn] roformer fallback to mdx: {exc}", flush=True)
+        return _run_mdx_stems(raw_bytes, body.filename)
 '''
 
-TUNNEL_LAUNCHER_CODE = r'''#@title 🚀 Start Unified Worker + Tunnel (ngrok / Cloudflare)
-TUNNEL_PROVIDER = "ngrok" #@param ["auto", "ngrok", "cloudflare", "pinggy", "localhost.run"]
+TUNNEL_LAUNCHER_CODE = r'''#@title 🚀 Start Unified Worker + Tunnel (Cloudflare / Vast.ai)
+TUNNEL_PROVIDER = "cloudflare" #@param ["cloudflare", "auto", "direct", "ngrok", "pinggy", "localhost.run"]
+CF_TUNNEL_TOKEN = "" #@param {type:"string"}
+CF_TUNNEL_URL = "" #@param {type:"string"}
 NGROK_AUTHTOKEN = "" #@param {type:"string"}
 NGROK_DOMAIN = "" #@param {type:"string"}
 PRELOAD_VOXCPM2 = True #@param {type:"boolean"}
@@ -716,23 +870,41 @@ subprocess.run(["pkill", "-f", "serveo.net"], stderr=subprocess.DEVNULL)
 subprocess.run(["pkill", "-f", "localtunnel"], stderr=subprocess.DEVNULL)
 subprocess.run(["pkill", "-f", "ngrok"], stderr=subprocess.DEVNULL)
 
-cf_bin = Path("/usr/local/bin/cloudflared")
+cf_found = shutil.which("cloudflared")
+cf_bin = Path(cf_found) if cf_found else Path("/usr/local/bin/cloudflared")
 cf_download_err = None
 if not cf_bin.is_file() or cf_bin.stat().st_size < 1_000_000:
+    cf_bin = Path("/usr/local/bin/cloudflared")
+    cf_url_bin = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
     try:
         subprocess.run(
-            ["curl", "-fsSL", "-o", str(cf_bin), "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
+            ["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "-o", str(cf_bin), cf_url_bin],
             check=True,
         )
         cf_bin.chmod(0o755)
     except Exception as exc:
-        cf_download_err = f"cloudflared download failed: {exc}"
+        try:
+            urllib.request.urlretrieve(cf_url_bin, str(cf_bin))
+            cf_bin.chmod(0o755)
+        except Exception as exc2:
+            cf_download_err = f"cloudflared download failed: {exc} / {exc2}"
+else:
+    try:
+        cf_bin.chmod(0o755)
+    except Exception:
+        pass
 
-token = secrets.token_urlsafe(24)
+WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
+WORKER_ROOT.mkdir(parents=True, exist_ok=True)
+token = (os.environ.get("BDUB_API_TOKEN") or "").strip() or secrets.token_urlsafe(24)
+(WORKER_ROOT / ".api_token").write_text(token + "\n", encoding="utf-8")
+WORKER_HOST = os.environ.get("WORKER_HOST", "0.0.0.0")
+WORKER_PORT = os.environ.get("WORKER_PORT", "8765")
 env = dict(
     os.environ,
     BDUB_API_TOKEN=token,
-    PYTHONPATH="/content:/content/dwbkit",
+    WORKER_ROOT=str(WORKER_ROOT),
+    PYTHONPATH=f"{WORKER_ROOT}:{WORKER_ROOT / 'dwbkit'}",
     TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
     PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
 )
@@ -757,7 +929,7 @@ if _nv_libs:
     _cur_ld = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
     env["LD_LIBRARY_PATH"] = ":".join(_nv_libs + [p for p in _cur_ld if p not in _nv_libs])
 uvicorn_proc = subprocess.Popen(
-    [sys.executable, "-m", "uvicorn", "bdub_colab_server:app", "--app-dir", "/content", "--host", "127.0.0.1", "--port", "8765"],
+    [sys.executable, "-m", "uvicorn", "bdub_colab_server:app", "--app-dir", str(WORKER_ROOT), "--host", WORKER_HOST, "--port", WORKER_PORT],
     env=env,
     stdout=subprocess.PIPE,
     stderr=subprocess.STDOUT,
@@ -815,9 +987,17 @@ def _get_secret(name):
         return ""
 
 
-def _verify_public_health(url):
+def _normalize_tunnel_url(url):
+    u = (url or "").strip().rstrip("/")
+    if u and not (u.startswith("http://") or u.startswith("https://")):
+        u = "https://" + u
+    return u
+
+
+def _verify_public_health(url, attempts=3, delay=1.5):
     target = url.rstrip("/") + "/health"
-    for _ in range(3):
+    tries = max(1, int(attempts))
+    for idx in range(tries):
         try:
             req = urllib.request.Request(target, headers=_TUNNEL_HEADERS)
             with urllib.request.urlopen(req, timeout=6) as resp:
@@ -826,19 +1006,21 @@ def _verify_public_health(url):
                     if isinstance(data, dict) and data.get("status") == "ok":
                         return True
         except Exception:
-            time.sleep(1.5)
+            if idx + 1 < tries:
+                time.sleep(delay)
     return False
 
 
 def _stop_proc(proc):
     if not proc:
         return
-    st_in = getattr(proc, "stdin", None)
-    if st_in:
-        try:
-            st_in.close()
-        except Exception:
-            pass
+    for stream_name in ("stdin", "stdout", "stderr"):
+        st = getattr(proc, stream_name, None)
+        if st:
+            try:
+                st.close()
+            except Exception:
+                pass
     try:
         proc.terminate()
         proc.wait(timeout=4)
@@ -864,42 +1046,57 @@ def _launch_and_match(cmd, pattern, timeout_sec, label, stop_on_429=False, fixed
     def _reader():
         if not proc.stdout:
             return
-        for ln in proc.stdout:
-            if not drained.is_set():
-                q.put(ln)
+        try:
+            for ln in proc.stdout:
+                if not drained.is_set():
+                    q.put(ln)
+        except (ValueError, OSError):
+            pass
 
     threading.Thread(target=_reader, daemon=True).start()
     logs = []
+    pending_urls = []
     seen_rate_limit = False
+    last_probe = 0.0
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         try:
             line = q.get(timeout=0.25)
+            clean = _ANSI_RE.sub("", line).rstrip()
         except queue.Empty:
+            clean = ""
             if proc.poll() is not None:
                 break
-            continue
-        clean = _ANSI_RE.sub("", line).rstrip()
+
+        force_probe = False
         if clean:
             logs.append(clean)
-        if stop_on_429 and ("429" in clean or "Tunnelstore" in clean):
-            seen_rate_limit = True
-            break
-        candidates = []
-        if fixed_url:
-            if re.search(pattern, clean):
-                candidates.append(fixed_url)
-        else:
-            for m in re.finditer(pattern, clean):
-                u = m.group(0)
-                if "dashboard.pinggy.io" in u or "admin.localhost.run" in u:
-                    continue
-                candidates.append(u)
-        for cand in candidates:
-            if _verify_public_health(cand):
-                drained.set()
-                return proc, cand, logs, False
-            logs.append(f"[{label}] health check failed for {cand}")
+            if stop_on_429 and ("429" in clean or "Too Many Requests" in clean or "Tunnelstore" in clean or "error code: 1015" in clean):
+                seen_rate_limit = True
+                break
+            if fixed_url:
+                if re.search(pattern, clean) and fixed_url not in pending_urls:
+                    pending_urls.append(fixed_url)
+                    force_probe = True
+            else:
+                for m in re.finditer(pattern, clean):
+                    u = m.group(0)
+                    if "dashboard.pinggy.io" in u or "admin.localhost.run" in u:
+                        continue
+                    if u not in pending_urls:
+                        pending_urls.append(u)
+                        force_probe = True
+            if "Registered tunnel connection" in clean and pending_urls:
+                force_probe = True
+
+        now = time.monotonic()
+        if pending_urls and (force_probe or (now - last_probe) >= 1.5):
+            last_probe = now
+            for cand in list(pending_urls):
+                if _verify_public_health(cand, attempts=1):
+                    drained.set()
+                    return proc, cand, logs, False
+                logs.append(f"[{label}] waiting for tunnel health on {cand}")
     rc = proc.poll()
     _stop_proc(proc)
     if not seen_rate_limit:
@@ -969,6 +1166,14 @@ def _start_ngrok(auth_token, domain=""):
     return _NgrokProc(), url
 
 
+def _resolve_cf_config():
+    tok = (CF_TUNNEL_TOKEN or "").strip() or _get_secret("CF_TUNNEL_TOKEN") or _get_secret("CLOUDFLARE_TUNNEL_TOKEN")
+    url = _normalize_tunnel_url(
+        (CF_TUNNEL_URL or "").strip() or _get_secret("CF_TUNNEL_URL") or _get_secret("CLOUDFLARE_TUNNEL_URL")
+    )
+    return tok, url
+
+
 def _resolve_ngrok_token():
     direct = (NGROK_AUTHTOKEN or "").strip()
     if direct:
@@ -980,22 +1185,42 @@ def _resolve_ngrok_token():
     return "", ""
 
 
+def _resolve_vast_direct_url():
+    wport = os.environ.get("WORKER_PORT", "8765")
+    ip = (os.environ.get("PUBLIC_IPADDR") or "").strip()
+    port = (os.environ.get(f"VAST_TCP_PORT_{wport}") or os.environ.get("VAST_TCP_PORT_8765") or "").strip()
+    if ip and port:
+        return f"http://{ip}:{port}"
+    return ""
+
+
 def _start_tunnel():
-    pref = (TUNNEL_PROVIDER or _get_secret("TUNNEL_PROVIDER") or "auto").strip().lower()
-    cf_token = _get_secret("CF_TUNNEL_TOKEN")
-    cf_url = _get_secret("CF_TUNNEL_URL").rstrip("/")
+    wport = os.environ.get("WORKER_PORT", "8765")
+    pref = (os.environ.get("TUNNEL_PROVIDER") or TUNNEL_PROVIDER or _get_secret("TUNNEL_PROVIDER") or "cloudflare").strip().lower()
+    if pref in ("cf", "cf-quick", "trycloudflare"):
+        pref = "cloudflare"
+    vast_url = _resolve_vast_direct_url()
+    if pref in ("direct", "none", "vast"):
+        direct_url = vast_url or f"http://{(os.environ.get('PUBLIC_IPADDR') or '127.0.0.1').strip()}:{wport}"
+        return None, direct_url, "vast-direct", []
+    cf_token, cf_url = _resolve_cf_config()
     ngrok_token, ngrok_src = _resolve_ngrok_token()
     ngrok_domain = (NGROK_DOMAIN or "").strip() or _get_secret("NGROK_DOMAIN")
     all_logs = []
     if cf_download_err:
         all_logs.append(cf_download_err)
 
+    if (cf_token and not cf_url) or (cf_url and not cf_token):
+        msg = "[cf-named] ต้องใส่ทั้ง CF_TUNNEL_TOKEN และ CF_TUNNEL_URL — ใช้ Cloudflare Quick Tunnel แทน..."
+        print(msg, flush=True)
+        all_logs.append(msg)
+
     if cf_token and cf_url and cf_bin.is_file() and pref in ("auto", "cloudflare", "cf-named"):
-        print("Trying Cloudflare Named Tunnel...", flush=True)
+        print(f"Trying Cloudflare Named Tunnel ({cf_url})...", flush=True)
         proc, url, logs, _ = _launch_and_match(
-            [str(cf_bin), "tunnel", "--no-autoupdate", "run", "--token", cf_token],
+            [str(cf_bin), "tunnel", "--no-autoupdate", "--protocol", "http2", "run", "--token", cf_token],
             r"Registered tunnel connection",
-            25,
+            40,
             "cloudflare-named",
             fixed_url=cf_url,
         )
@@ -1003,8 +1228,29 @@ def _start_tunnel():
         if proc and url:
             return proc, url, "cloudflare-named", all_logs
 
+    if cf_bin.is_file() and pref in ("auto", "cloudflare"):
+        for attempt in range(1, 4):
+            print(f"Trying Cloudflare Quick Tunnel (attempt {attempt}/3)...", flush=True)
+            proc, url, logs, hit_429 = _launch_and_match(
+                [str(cf_bin), "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:8765"],
+                r"https://[a-zA-Z0-9\-]+\.trycloudflare\.com",
+                40,
+                "cloudflare",
+                stop_on_429=True,
+            )
+            all_logs.extend(logs[-10:])
+            if proc and url:
+                return proc, url, "cloudflare", all_logs
+            if attempt < 3:
+                wait_s = 3 * attempt if hit_429 else 2
+                why = "returned 429" if hit_429 else "did not pass health check"
+                print(f"Cloudflare Quick Tunnel {why}; retrying in {wait_s}s...", flush=True)
+                time.sleep(wait_s)
+            elif hit_429 and pref == "auto":
+                print("Cloudflare Quick Tunnel rate-limited (429); switching to fallback tunnel...", flush=True)
+
     if pref == "ngrok" and not ngrok_token:
-        print("[ngrok] ยังไม่ได้ใส่ NGROK_AUTHTOKEN (กรอกในช่องฟอร์มด้านบน หรือเพิ่มใน Colab Secrets ชื่อ NGROK_AUTHTOKEN แล้วเปิด Notebook access) — สลับไป Tunnel สำรองให้อัตโนมัติ...", flush=True)
+        print("[ngrok] ยังไม่ได้ใส่ NGROK_AUTHTOKEN — สลับไป Tunnel สำรองให้อัตโนมัติ...", flush=True)
         pref = "auto"
 
     if ngrok_token and pref in ("auto", "ngrok"):
@@ -1020,27 +1266,6 @@ def _start_tunnel():
             msg = f"[ngrok] failed: {exc}"
             print(msg, flush=True)
             all_logs.append(msg)
-
-    if cf_bin.is_file() and pref in ("auto", "cloudflare"):
-        for attempt in range(1, 3):
-            print(f"Trying Cloudflare Quick Tunnel (attempt {attempt}/2)...", flush=True)
-            proc, url, logs, hit_429 = _launch_and_match(
-                [str(cf_bin), "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:8765"],
-                r"https://[a-zA-Z0-9\-]+\.trycloudflare\.com",
-                25,
-                "cloudflare",
-                stop_on_429=True,
-            )
-            all_logs.extend(logs[-10:])
-            if proc and url:
-                return proc, url, "cloudflare", all_logs
-            if hit_429:
-                if attempt == 1:
-                    print("Cloudflare Quick Tunnel returned 429; retrying once in 3s before fallback...", flush=True)
-                    time.sleep(3)
-                else:
-                    print("Cloudflare Quick Tunnel rate-limited (429); switching to fallback tunnel...", flush=True)
-                    break
 
     if shutil.which("ssh") and pref in ("auto", "pinggy"):
         print("Trying Pinggy SSH tunnel (port 443)...", flush=True)
@@ -1113,14 +1338,23 @@ tunnel_proc, public_url, tunnel_provider, last_logs = _start_tunnel()
 if not public_url:
     _stop_proc(uvicorn_proc)
     raise RuntimeError(
-        "Failed to obtain public Tunnel URL from all providers.\n"
-        "Tip: Add NGROK_AUTHTOKEN (or CF_TUNNEL_TOKEN + CF_TUNNEL_URL) in Colab Secrets (key icon on left sidebar) to avoid shared-IP 429 rate limits permanently.\n"
+        "Failed to obtain public Tunnel URL.\n"
+        "Tip: Default is Cloudflare Quick Tunnel (*.trycloudflare.com). If shared Colab IP hits 429, set CF_TUNNEL_TOKEN + CF_TUNNEL_URL (Cloudflare Named Tunnel) or switch TUNNEL_PROVIDER to 'auto'.\n"
         + "\n".join(last_logs[-20:])
     )
 
+try:
+    (WORKER_ROOT / ".tunnel_url").write_text(public_url + "\n", encoding="utf-8")
+except Exception:
+    pass
+vast_direct_url = _resolve_vast_direct_url()
 print("=" * 64)
-print("Unified bdub + H3 Colab Worker [v2.3.0] READY! Paste into BStudio Hub (8787/hub), bdub (4198), or h3 (4197):")
+print("Unified vdoLab + H3 + LTX-2.5 + Qwen Image Worker [v2.4.0] READY!")
 print(f"Tunnel URL : {public_url}")
+print(f"Dashboard  : {public_url}/dashboard?token={token}")
+if vast_direct_url and vast_direct_url != public_url:
+    print(f"Vast Direct: {vast_direct_url}")
+    print(f"Vast Dash  : {vast_direct_url}/dashboard?token={token}")
 print(f"API_TOKEN  : {token}")
 print(f"Provider   : {tunnel_provider}")
 print("=" * 64)
@@ -1145,23 +1379,31 @@ def build_unified_notebook(
     """Build a single Colab nbformat-4 notebook serving H3 video + bdub TTS/ASR behind API_TOKEN."""
     root = Path(h3_root)
     setup_parts = [
+        "import os\n",
         "from pathlib import Path\n",
-        "dwb_dir = Path('/content/dwbkit')\n",
+        "WORKER_ROOT = Path(os.environ.get('WORKER_ROOT') or ('/content' if Path('/content').is_dir() else '/workspace/vdolab_worker'))\n",
+        "WORKER_ROOT.mkdir(parents=True, exist_ok=True)\n",
+        "dwb_dir = WORKER_ROOT / 'dwbkit'\n",
         "dwb_dir.mkdir(parents=True, exist_ok=True)\n",
     ]
-    for name in ("live_recipe.py", "relay.py", "live_worker.py"):
-        src = (root / name).read_text(encoding="utf-8-sig")
-        setup_parts.append(f"(dwb_dir / {name!r}).write_text({src!r}, encoding='utf-8')\n")
-    for ext_name in ("colab_lipsync_routes.py", "colab_lipsync_pro.py", "colab_media_routes.py", "colab_ext_helpers.py"):
+    for name in ("live_recipe.py", "relay.py", "live_worker.py", "ltx25_recipe.py", "ltx25_worker.py"):
+        fpath = root / name
+        if fpath.is_file():
+            src = fpath.read_text(encoding="utf-8-sig")
+            setup_parts.append(f"(dwb_dir / {name!r}).write_text({src!r}, encoding='utf-8')\n")
+    for ext_name in (
+        "colab_lipsync_routes.py", "colab_lipsync_pro.py", "colab_media_routes.py",
+        "colab_ext_helpers.py", "colab_image_routes.py", "colab_dashboard_ui.py", "colab_dashboard_routes.py",
+    ):
         ext_path = root / ext_name
         if ext_path.is_file():
             ext_src = ext_path.read_text(encoding="utf-8-sig")
-            setup_parts.append(f"Path('/content/{ext_name}').write_text({ext_src!r}, encoding='utf-8')\n")
-    setup_parts.append(f"H3_ROUTES = r'''{H3_ROUTES_CODE}'''\n")
-    setup_parts.append("Path('/content/h3_tunnel_routes.py').write_text(H3_ROUTES, encoding='utf-8')\n")
-    setup_parts.append(f"SERVER_CODE = r'''{UNIFIED_SERVER_CODE}'''\n")
-    setup_parts.append("Path('/content/bdub_colab_server.py').write_text(SERVER_CODE, encoding='utf-8')\n")
-    setup_parts.append("print('Wrote Unified H3 + bdub worker files.')\n")
+            setup_parts.append(f"(WORKER_ROOT / {ext_name!r}).write_text({ext_src!r}, encoding='utf-8')\n")
+    setup_parts.append(f"H3_ROUTES = {H3_ROUTES_CODE!r}\n")
+    setup_parts.append("(WORKER_ROOT / 'h3_tunnel_routes.py').write_text(H3_ROUTES, encoding='utf-8')\n")
+    setup_parts.append(f"SERVER_CODE = {UNIFIED_SERVER_CODE!r}\n")
+    setup_parts.append("(WORKER_ROOT / 'bdub_colab_server.py').write_text(SERVER_CODE, encoding='utf-8')\n")
+    setup_parts.append("print(f'Wrote Unified H3 + bdub worker files into {WORKER_ROOT}.')\n")
 
     def cell(code: str) -> dict[str, Any]:
         return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": code.splitlines(True)}
@@ -1180,8 +1422,8 @@ def build_unified_notebook(
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    "# [v2.3.0] Unified Colab Worker: VoxCPM2 + ACE-Step 1.5 (Thai Songs/Chanting) + MMAudio/TangoFlux SFX + Lip-Sync + H3\n\n",
-                    "รันเซสชันเดียวเชื่อมได้ทั้ง **BStudio Hub (8787)**, **bdub Studio (4198)**, **H3 Video Board (4197)** และ **MCP `vproject-audio`** ผ่าน Tunnel + `API_TOKEN`\n",
+                    "# [v2.3.3] Unified Colab Worker: VoxCPM2 + ACE-Step 1.5 (Thai Songs/Chanting) + MMAudio/TangoFlux SFX + Lip-Sync + H3\n\n",
+                    "รันเซสชันเดียวเชื่อมได้ทั้ง **BStudio Hub (8787)**, **bdub Studio (4198)**, **H3 Video Board (4197)** และ **MCP `vproject-audio`** ผ่าน **Cloudflare Tunnel (`trycloudflare.com`)** + `API_TOKEN`\n",
                     "- **T4 GPU (15 GB):** รัน `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning), `ACE-Step 1.5` (เพลงร้องไทย/บทสวดมนต์+Ref-Audio), `MMAudio`/`TangoFlux` (Text-to-SFX & Foley), `MuseTalk v1.5`, `BS-RoFormer`, `WhisperX`\n",
                     "- **L4 GPU (24 GB แนะนำ):** รันครบทุกอย่างรวม `LatentSync v1.6`, `CodeFormer`, `Resemble Enhance` และ `H3` + `RelayVSR 2×`\n",
                     "- (โมเดลเสริมอย่าง ACE-Step 1.5, MMAudio, TangoFlux, MuseTalk v1.5, IndexTTS-2 และ ComfyUI H3 จะติดตั้งอัตโนมัติเฉพาะเมื่อมีการเรียกใช้งานครั้งแรก)",
@@ -1189,8 +1431,10 @@ def build_unified_notebook(
             },
             cell(
                 '!nvidia-smi || echo "No GPU detected - running in CPU test mode (bdub only)"\n'
-                "!apt-get -qq install -y sox libsox-fmt-all >/dev/null 2>&1 || true\n"
-                '!pip install -q --prefer-binary "transformers>=4.51.0,<4.58.0" voxcpm audio-separator faster-whisper soundfile fastapi uvicorn pyngrok pythainlp nvidia-cublas-cu12 nvidia-cudnn-cu12\n'
+                '!command -v ffmpeg >/dev/null 2>&1 || apt-get -qq update >/dev/null 2>&1 || true\n'
+                "!apt-get -qq install -y ffmpeg sox libsox-fmt-all >/dev/null 2>&1 || true\n"
+                '!python3 -c \'import subprocess,sys,torch; g=subprocess.run(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],capture_output=True,text=True).stdout.upper(); arch=getattr(torch.cuda,"get_arch_list",lambda:[])(); need=("5090" in g or "5080" in g or "B200" in g) and "sm_120" not in arch; print("[Blackwell] Upgrading PyTorch to cu128..." if need else f"[PyTorch] {torch.__version__} OK"); sys.exit(42 if need else 0)\' || pip install -q --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128\n'
+                '!pip install -q --prefer-binary "transformers>=4.51.0,<4.58.0" "diffusers>=0.30.2,<0.37.0" "huggingface-hub>=0.34.0,<1.0" hf_transfer gguf sentencepiece protobuf av voxcpm audio-separator faster-whisper soundfile fastapi uvicorn pyngrok pythainlp nvidia-cublas-cu12 nvidia-cudnn-cu12\n'
                 "!pip install -q --prefer-binary onnxruntime-gpu || pip install -q --prefer-binary onnxruntime\n"
                 "!curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64\n"
                 "!chmod +x /usr/local/bin/cloudflared\n"
@@ -1209,15 +1453,20 @@ def build_dub_only_notebook(
 ) -> dict[str, Any]:
     """Build a lightweight fast-boot Colab notebook for voice-only dubbing (VoxCPM2 + faster-whisper + ngrok)."""
     root = Path(h3_root)
-    setup_parts = ["from pathlib import Path\n"]
+    setup_parts = [
+        "import os\n",
+        "from pathlib import Path\n",
+        "WORKER_ROOT = Path(os.environ.get('WORKER_ROOT') or ('/content' if Path('/content').is_dir() else '/workspace/vdolab_worker'))\n",
+        "WORKER_ROOT.mkdir(parents=True, exist_ok=True)\n",
+    ]
     for ext_name in ("colab_media_routes.py", "colab_ext_helpers.py"):
         ext_path = root / ext_name
         if ext_path.is_file():
             ext_src = ext_path.read_text(encoding="utf-8-sig")
-            setup_parts.append(f"Path('/content/{ext_name}').write_text({ext_src!r}, encoding='utf-8')\n")
-    setup_parts.append(f"SERVER_CODE = r'''{UNIFIED_SERVER_CODE}'''\n")
-    setup_parts.append("Path('/content/bdub_colab_server.py').write_text(SERVER_CODE, encoding='utf-8')\n")
-    setup_parts.append("print('Wrote lightweight bdub VoxCPM2 voice-only worker files.')\n")
+            setup_parts.append(f"(WORKER_ROOT / {ext_name!r}).write_text({ext_src!r}, encoding='utf-8')\n")
+    setup_parts.append(f"SERVER_CODE = {UNIFIED_SERVER_CODE!r}\n")
+    setup_parts.append("(WORKER_ROOT / 'bdub_colab_server.py').write_text(SERVER_CODE, encoding='utf-8')\n")
+    setup_parts.append("print(f'Wrote lightweight bdub VoxCPM2 voice-only worker files into {WORKER_ROOT}.')\n")
 
     def cell(code: str) -> dict[str, Any]:
         return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": code.splitlines(True)}
@@ -1236,16 +1485,21 @@ def build_dub_only_notebook(
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    "# [v2.3.0] bdub T4 Audio-All-in-One Colab Worker: VoxCPM2 + ACE-Step 1.5 + MMAudio/TangoFlux SFX + faster-whisper\n\n",
+                    "# [v2.3.3] bdub T4 Audio-All-in-One Colab Worker: VoxCPM2 + ACE-Step 1.5 + MMAudio/TangoFlux SFX + faster-whisper\n\n",
                     "โหมดเบาเปิดไวบน **T4 GPU ฟรี** สำหรับงาน **เสียงครบวงจร** (ไม่ลง H3 / MuseTalk / LatentSync)\n",
                     "- **พร้อมใช้ทันที:** `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning) + `faster-whisper`\n",
                     "- **Lazy-Load เมื่อเรียกใช้ (ไม่กินเวลาบูต/VRAM ก่อนเรียก):** `ACE-Step 1.5` (เพลงร้องไทย/สวดมนต์+Ref-Audio), `MMAudio`/`TangoFlux` (Text-to-SFX & Foley), `Resemble Enhance`\n",
-                    "- ดึง **`NGROK_AUTHTOKEN`** จาก Colab Secrets (รูปกุญแจด้านซ้าย) หรือกรอกในฟอร์มเซลล์สุดท้ายได้ทันที",
+                    "- ใช้ **Cloudflare Tunnel (`trycloudflare.com`, ฟรีไม่ต้องใส่ token)** เป็นค่าเริ่มต้น หรือตั้ง **`CF_TUNNEL_TOKEN` + `CF_TUNNEL_URL`** / **`NGROK_AUTHTOKEN`** ใน Colab Secrets หรือฟอร์มเซลล์สุดท้าย",
                 ],
             },
             cell(
                 '!nvidia-smi || echo "No GPU detected - running in CPU test mode"\n'
+                '!command -v ffmpeg >/dev/null 2>&1 || apt-get -qq update >/dev/null 2>&1 || true\n'
+                "!apt-get -qq install -y ffmpeg >/dev/null 2>&1 || true\n"
+                '!python3 -c \'import subprocess,sys,torch; g=subprocess.run(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],capture_output=True,text=True).stdout.upper(); arch=getattr(torch.cuda,"get_arch_list",lambda:[])(); need=("5090" in g or "5080" in g or "B200" in g) and "sm_120" not in arch; print("[Blackwell] Upgrading PyTorch to cu128..." if need else f"[PyTorch] {torch.__version__} OK"); sys.exit(42 if need else 0)\' || pip install -q --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128\n'
                 '!pip install -q --prefer-binary "transformers>=4.51.0,<4.58.0" voxcpm faster-whisper soundfile fastapi uvicorn pyngrok pythainlp huggingface_hub\n'
+                "!curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64\n"
+                "!chmod +x /usr/local/bin/cloudflared\n"
                 "!ffmpeg -version | head -n 2\n"
             ),
             cell("".join(setup_parts)),

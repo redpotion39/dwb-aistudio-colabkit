@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import gc
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 import wave
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,8 +21,23 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 _RELEASE_GPU_CB: Callable[[str], None] | None = None
-_ACE_STEP_DIR = Path(os.environ.get("ACESTEP_DIR", "/content/ACE-Step-1.5"))
-_MMAUDIO_DIR = Path(os.environ.get("MMAUDIO_DIR", "/content/MMAudio"))
+_GPU_LOCK: Any = None
+_WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
+_ACE_STEP_DIR = Path(os.environ.get("ACESTEP_DIR", str(_WORKER_ROOT / "ACE-Step-1.5")))
+_MMAUDIO_DIR = Path(os.environ.get("MMAUDIO_DIR", str(_WORKER_ROOT / "MMAudio")))
+_ASYNC_JOB_TTL_SEC = 600.0
+_MAX_RETAINED_ASYNC_JOBS = 12
+
+
+def _gpu_guard():
+    return _GPU_LOCK if _GPU_LOCK is not None else nullcontext()
+
+
+def _decode_b64_or_400(raw_b64: str, field_name: str) -> bytes:
+    try:
+        return base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 in {field_name}: {exc}") from exc
 
 
 def _to_wav(src: Path, dst: Path, *, sample_rate: int = 48000, channels: int = 2) -> Path:
@@ -169,6 +187,7 @@ try:
         "task_type": "cover" if cfg.get("ref_audio") else "text2music",
         "caption": cfg["prompt"],
         "prompt": cfg["prompt"],
+        "negative_prompt": cfg.get("negative_prompt") or None,
         "lyrics": cfg["lyrics"],
         "vocal_language": cfg["language"],
         "instrumental": bool(cfg["instrumental"]),
@@ -224,6 +243,8 @@ except Exception as api_exc:
     ]
     if cfg.get("bpm"):
         toml_lines.append(f'bpm = {int(cfg["bpm"])}')
+    if cfg.get("negative_prompt"):
+        toml_lines.append(f'negative_prompt = {json.dumps(cfg["negative_prompt"], ensure_ascii=False)}')
     if cfg.get("ref_audio"):
         toml_lines.append(f'ref_audio = {json.dumps(cfg["ref_audio"])}')
         toml_lines.append(f'src_audio = {json.dumps(cfg["ref_audio"])}')
@@ -261,8 +282,9 @@ def _ensure_acestep_installed() -> None:
             [
                 sys.executable, "-m", "pip", "install", "-q",
                 "transformers>=4.51.0,<4.58.0",
+                "diffusers>=0.30.2,<0.37.0",
                 "loguru", "einops", "vector-quantize-pytorch", "diskcache",
-                "toml", "accelerate", "diffusers", "scipy", "matplotlib",
+                "toml", "accelerate", "scipy", "matplotlib",
                 "py3langid", "num2words",
             ],
             check=True,
@@ -270,70 +292,72 @@ def _ensure_acestep_installed() -> None:
 
 
 def _run_ace_step(payload: BGMGenPayload) -> dict[str, Any]:
-    if _RELEASE_GPU_CB is not None:
-        _RELEASE_GPU_CB("acestep")
-    _ensure_acestep_installed()
+    ref_raw_bytes = _decode_b64_or_400(payload.ref_audio_b64, "ref_audio_b64") if payload.ref_audio_b64.strip() else b""
+    with _gpu_guard():
+        if _RELEASE_GPU_CB is not None:
+            _RELEASE_GPU_CB("acestep")
+        _ensure_acestep_installed()
 
-    with tempfile.TemporaryDirectory(prefix="colab_acestep_") as td:
-        tmp = Path(td)
-        out_dir = tmp / "out"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        prompt = payload.prompt.strip()
-        if payload.instrumental and "instrumental" not in prompt.lower():
-            prompt = f"{prompt}, instrumental, no vocals"
-        if payload.bpm:
-            prompt = f"{prompt}, {int(payload.bpm)} bpm"
+        with tempfile.TemporaryDirectory(prefix="colab_acestep_") as td:
+            tmp = Path(td)
+            out_dir = tmp / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            prompt = payload.prompt.strip()
+            if payload.instrumental and "instrumental" not in prompt.lower():
+                prompt = f"{prompt}, instrumental, no vocals"
+            if payload.bpm:
+                prompt = f"{prompt}, {int(payload.bpm)} bpm"
 
-        ref_wav_path = ""
-        if payload.ref_audio_b64.strip():
-            raw_ref = tmp / (Path(payload.ref_audio_filename).name or "ref.wav")
-            raw_ref.write_bytes(base64.b64decode(payload.ref_audio_b64))
-            ref_wav = _to_wav(raw_ref, tmp / "ref_48k.wav", sample_rate=48000, channels=2)
-            ref_wav_path = str(ref_wav)
+            ref_wav_path = ""
+            if ref_raw_bytes:
+                raw_ref = tmp / (Path(payload.ref_audio_filename).name or "ref.wav")
+                raw_ref.write_bytes(ref_raw_bytes)
+                ref_wav = _to_wav(raw_ref, tmp / "ref_48k.wav", sample_rate=48000, channels=2)
+                ref_wav_path = str(ref_wav)
 
-        lang = (payload.language or "th").strip().lower()
-        if lang == "auto":
-            lang = "unknown"
-        job_cfg = {
-            "repo_dir": str(_ACE_STEP_DIR),
-            "out_dir": str(out_dir),
-            "prompt": prompt,
-            "lyrics": "" if payload.instrumental else payload.lyrics.strip(),
-            "language": lang,
-            "instrumental": bool(payload.instrumental),
-            "negative_prompt": payload.negative_prompt.strip(),
-            "duration_sec": float(payload.duration_sec),
-            "bpm": int(payload.bpm) if payload.bpm else None,
-            "seed": int(payload.seed) if payload.seed is not None else None,
-            "ref_audio": ref_wav_path,
-            "ref_audio_strength": float(payload.ref_audio_strength),
-        }
-        cfg_file = tmp / "job.json"
-        import json as _json
-        cfg_file.write_text(_json.dumps(job_cfg, ensure_ascii=False), encoding="utf-8")
-        runner = tmp / "run_acestep.py"
-        _write_acestep_runner_script(runner)
-        env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True", TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1")
-        try:
-            import torch as _torch
-            if _torch.cuda.is_available() and _torch.cuda.get_device_capability(0)[0] < 8:
-                env.setdefault("ACESTEP_DTYPE", "float32")
-        except Exception:
-            pass
-        proc = subprocess.run([sys.executable, str(runner), str(cfg_file)], cwd=str(_ACE_STEP_DIR), env=env, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"ACE-Step 1.5 failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-700:]}")
-        audio_files = sorted(
-            [p for p in out_dir.rglob("*") if p.suffix.lower() in (".wav", ".mp3", ".flac")],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if not audio_files:
-            raise RuntimeError("ACE-Step 1.5 completed without producing an audio file")
-        out_48 = _to_wav(audio_files[0], tmp / "bgm_48k.wav", sample_rate=48000, channels=2)
-        wav_bytes = out_48.read_bytes()
-        dur = _wav_duration(out_48)
-    gc.collect()
+            lang = (payload.language or "th").strip().lower()
+            if lang == "auto":
+                lang = "unknown"
+            job_cfg = {
+                "repo_dir": str(_ACE_STEP_DIR),
+                "out_dir": str(out_dir),
+                "prompt": prompt,
+                "lyrics": "" if payload.instrumental else payload.lyrics.strip(),
+                "language": lang,
+                "instrumental": bool(payload.instrumental),
+                "negative_prompt": payload.negative_prompt.strip(),
+                "duration_sec": float(payload.duration_sec),
+                "bpm": int(payload.bpm) if payload.bpm else None,
+                "seed": int(payload.seed) if payload.seed is not None else None,
+                "ref_audio": ref_wav_path,
+                "ref_audio_strength": float(payload.ref_audio_strength),
+            }
+            cfg_file = tmp / "job.json"
+            import json as _json
+            cfg_file.write_text(_json.dumps(job_cfg, ensure_ascii=False), encoding="utf-8")
+            runner = tmp / "run_acestep.py"
+            _write_acestep_runner_script(runner)
+            env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True", TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1")
+            try:
+                import torch as _torch
+                if _torch.cuda.is_available() and _torch.cuda.get_device_capability(0)[0] < 8:
+                    env.setdefault("ACESTEP_DTYPE", "float32")
+            except Exception:
+                pass
+            proc = subprocess.run([sys.executable, str(runner), str(cfg_file)], cwd=str(_ACE_STEP_DIR), env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"ACE-Step 1.5 failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-700:]}")
+            audio_files = sorted(
+                [p for p in out_dir.rglob("*") if p.suffix.lower() in (".wav", ".mp3", ".flac")],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if not audio_files:
+                raise RuntimeError("ACE-Step 1.5 completed without producing an audio file")
+            out_48 = _to_wav(audio_files[0], tmp / "bgm_48k.wav", sample_rate=48000, channels=2)
+            wav_bytes = out_48.read_bytes()
+            dur = _wav_duration(out_48)
+        gc.collect()
     return {
         "audio_wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
         "duration_sec": dur,
@@ -342,46 +366,48 @@ def _run_ace_step(payload: BGMGenPayload) -> dict[str, Any]:
 
 
 def _run_mmaudio(payload: FoleyPayload) -> dict[str, Any]:
-    if _RELEASE_GPU_CB is not None:
-        _RELEASE_GPU_CB("mmaudio")
-    if not _MMAUDIO_DIR.is_dir():
-        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/hkchengrex/MMAudio.git", str(_MMAUDIO_DIR)], check=True)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", str(_MMAUDIO_DIR)], check=False)
+    vid_bytes = _decode_b64_or_400(payload.video_b64, "video_b64")
+    with _gpu_guard():
+        if _RELEASE_GPU_CB is not None:
+            _RELEASE_GPU_CB("mmaudio")
+        if not _MMAUDIO_DIR.is_dir():
+            subprocess.run(["git", "clone", "--depth", "1", "https://github.com/hkchengrex/MMAudio.git", str(_MMAUDIO_DIR)], check=True)
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", str(_MMAUDIO_DIR)], check=False)
 
-    with tempfile.TemporaryDirectory(prefix="colab_mmaudio_") as td:
-        tmp = Path(td)
-        vid = tmp / (Path(payload.video_filename).name or "shot.mp4")
-        vid.write_bytes(base64.b64decode(payload.video_b64))
-        out_dir = tmp / "out"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        help_txt = _mmaudio_help_text()
-        out_flag = "--output_dir" if "--output_dir" in help_txt else "--output"
-        cmd = [
-            sys.executable, "demo.py",
-            "--video", str(vid),
-            "--prompt", payload.prompt.strip(),
-            "--negative_prompt", payload.negative_prompt.strip(),
-            out_flag, str(out_dir),
-        ]
-        if "--skip_video_composite" in help_txt:
-            cmd.append("--skip_video_composite")
-        if payload.duration_sec and payload.duration_sec > 0:
-            cmd.extend(["--duration", f"{float(payload.duration_sec):.2f}"])
-        env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True", TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1")
-        proc = subprocess.run(cmd, cwd=str(_MMAUDIO_DIR), env=env, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"MMAudio failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}")
-        audio_files = sorted(
-            [p for p in out_dir.rglob("*") if p.suffix.lower() in (".wav", ".flac", ".mp3")],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if not audio_files:
-            raise RuntimeError("MMAudio completed without producing an audio file")
-        out_48 = _to_wav(audio_files[0], tmp / "foley_48k.wav", sample_rate=48000, channels=2)
-        wav_bytes = out_48.read_bytes()
-        dur = _wav_duration(out_48)
-    gc.collect()
+        with tempfile.TemporaryDirectory(prefix="colab_mmaudio_") as td:
+            tmp = Path(td)
+            vid = tmp / (Path(payload.video_filename).name or "shot.mp4")
+            vid.write_bytes(vid_bytes)
+            out_dir = tmp / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            help_txt = _mmaudio_help_text()
+            out_flag = "--output_dir" if "--output_dir" in help_txt else "--output"
+            cmd = [
+                sys.executable, "demo.py",
+                "--video", str(vid),
+                "--prompt", payload.prompt.strip(),
+                "--negative_prompt", payload.negative_prompt.strip(),
+                out_flag, str(out_dir),
+            ]
+            if "--skip_video_composite" in help_txt:
+                cmd.append("--skip_video_composite")
+            if payload.duration_sec and payload.duration_sec > 0:
+                cmd.extend(["--duration", f"{float(payload.duration_sec):.2f}"])
+            env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True", TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1")
+            proc = subprocess.run(cmd, cwd=str(_MMAUDIO_DIR), env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"MMAudio failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}")
+            audio_files = sorted(
+                [p for p in out_dir.rglob("*") if p.suffix.lower() in (".wav", ".flac", ".mp3")],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if not audio_files:
+                raise RuntimeError("MMAudio completed without producing an audio file")
+            out_48 = _to_wav(audio_files[0], tmp / "foley_48k.wav", sample_rate=48000, channels=2)
+            wav_bytes = out_48.read_bytes()
+            dur = _wav_duration(out_48)
+        gc.collect()
     return {
         "audio_wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
         "duration_sec": dur,
@@ -390,35 +416,37 @@ def _run_mmaudio(payload: FoleyPayload) -> dict[str, Any]:
 
 
 def _run_resemble_enhance(payload: EnhancePayload) -> dict[str, Any]:
-    if _RELEASE_GPU_CB is not None:
-        _RELEASE_GPU_CB("enhance")
-    try:
-        import resemble_enhance  # noqa: F401
-    except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "resemble-enhance"], check=True)
+    raw_bytes = _decode_b64_or_400(payload.audio_b64, "audio_b64")
+    with _gpu_guard():
+        if _RELEASE_GPU_CB is not None:
+            _RELEASE_GPU_CB("enhance")
+        try:
+            import resemble_enhance  # noqa: F401
+        except ImportError:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "resemble-enhance"], check=True)
 
-    with tempfile.TemporaryDirectory(prefix="colab_enhance_") as td:
-        tmp = Path(td)
-        in_dir, out_dir = tmp / "in", tmp / "out"
-        in_dir.mkdir()
-        out_dir.mkdir()
-        raw = tmp / (Path(payload.filename).name or "speech.wav")
-        raw.write_bytes(base64.b64decode(payload.audio_b64))
-        _to_wav(raw, in_dir / "speech.wav", sample_rate=44100, channels=1)
+        with tempfile.TemporaryDirectory(prefix="colab_enhance_") as td:
+            tmp = Path(td)
+            in_dir, out_dir = tmp / "in", tmp / "out"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            raw = tmp / (Path(payload.filename).name or "speech.wav")
+            raw.write_bytes(raw_bytes)
+            _to_wav(raw, in_dir / "speech.wav", sample_rate=44100, channels=1)
 
-        cmd = ["resemble-enhance", str(in_dir), str(out_dir)]
-        if payload.denoise_only:
-            cmd.append("--denoise_only")
-        env = dict(os.environ, TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1")
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"resemble-enhance failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}")
-        enhanced = out_dir / "speech.wav"
-        if not enhanced.is_file():
-            raise RuntimeError("resemble-enhance did not produce speech.wav")
-        out_48 = _to_wav(enhanced, tmp / "enhanced_48k.wav", sample_rate=48000, channels=1)
-        wav_bytes = out_48.read_bytes()
-        dur = _wav_duration(out_48)
+            cmd = ["resemble-enhance", str(in_dir), str(out_dir)]
+            if payload.denoise_only:
+                cmd.append("--denoise_only")
+            env = dict(os.environ, TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1")
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"resemble-enhance failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}")
+            enhanced = out_dir / "speech.wav"
+            if not enhanced.is_file():
+                raise RuntimeError("resemble-enhance did not produce speech.wav")
+            out_48 = _to_wav(enhanced, tmp / "enhanced_48k.wav", sample_rate=48000, channels=1)
+            wav_bytes = out_48.read_bytes()
+            dur = _wav_duration(out_48)
     return {
         "audio_wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
         "duration_sec": dur,
@@ -430,44 +458,45 @@ def _run_text_sfx(payload: SFXGenPayload) -> dict[str, Any]:
     engine = (payload.engine or "auto").strip().lower()
     if engine == "tangoflux":
         return _run_tangoflux_sfx(payload)
-    if _RELEASE_GPU_CB is not None:
-        _RELEASE_GPU_CB("mmaudio")
-    if not _MMAUDIO_DIR.is_dir():
-        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/hkchengrex/MMAudio.git", str(_MMAUDIO_DIR)], check=True)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", str(_MMAUDIO_DIR)], check=False)
+    with _gpu_guard():
+        if _RELEASE_GPU_CB is not None:
+            _RELEASE_GPU_CB("mmaudio")
+        if not _MMAUDIO_DIR.is_dir():
+            subprocess.run(["git", "clone", "--depth", "1", "https://github.com/hkchengrex/MMAudio.git", str(_MMAUDIO_DIR)], check=True)
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", str(_MMAUDIO_DIR)], check=False)
 
-    with tempfile.TemporaryDirectory(prefix="colab_sfx_") as td:
-        tmp = Path(td)
-        out_dir = tmp / "out"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        help_txt = _mmaudio_help_text()
-        out_flag = "--output_dir" if "--output_dir" in help_txt else "--output"
-        cmd = [
-            sys.executable, "demo.py",
-            "--prompt", payload.prompt.strip(),
-            "--negative_prompt", payload.negative_prompt.strip(),
-            "--duration", f"{float(payload.duration_sec):.2f}",
-            out_flag, str(out_dir),
-        ]
-        if "--skip_video_composite" in help_txt:
-            cmd.append("--skip_video_composite")
-        if payload.seed is not None:
-            cmd.extend(["--seed", str(int(payload.seed))])
-        env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True", TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1")
-        proc = subprocess.run(cmd, cwd=str(_MMAUDIO_DIR), env=env, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"MMAudio text-SFX failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}")
-        audio_files = sorted(
-            [p for p in out_dir.rglob("*") if p.suffix.lower() in (".wav", ".flac", ".mp3")],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if not audio_files:
-            raise RuntimeError("MMAudio text-SFX completed without producing an audio file")
-        out_48 = _to_wav(audio_files[0], tmp / "sfx_48k.wav", sample_rate=48000, channels=2)
-        wav_bytes = out_48.read_bytes()
-        dur = _wav_duration(out_48)
-    gc.collect()
+        with tempfile.TemporaryDirectory(prefix="colab_sfx_") as td:
+            tmp = Path(td)
+            out_dir = tmp / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            help_txt = _mmaudio_help_text()
+            out_flag = "--output_dir" if "--output_dir" in help_txt else "--output"
+            cmd = [
+                sys.executable, "demo.py",
+                "--prompt", payload.prompt.strip(),
+                "--negative_prompt", payload.negative_prompt.strip(),
+                "--duration", f"{float(payload.duration_sec):.2f}",
+                out_flag, str(out_dir),
+            ]
+            if "--skip_video_composite" in help_txt:
+                cmd.append("--skip_video_composite")
+            if payload.seed is not None:
+                cmd.extend(["--seed", str(int(payload.seed))])
+            env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True", TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1")
+            proc = subprocess.run(cmd, cwd=str(_MMAUDIO_DIR), env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"MMAudio text-SFX failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}")
+            audio_files = sorted(
+                [p for p in out_dir.rglob("*") if p.suffix.lower() in (".wav", ".flac", ".mp3")],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if not audio_files:
+                raise RuntimeError("MMAudio text-SFX completed without producing an audio file")
+            out_48 = _to_wav(audio_files[0], tmp / "sfx_48k.wav", sample_rate=48000, channels=2)
+            wav_bytes = out_48.read_bytes()
+            dur = _wav_duration(out_48)
+        gc.collect()
     return {
         "audio_wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
         "duration_sec": dur,
@@ -476,39 +505,40 @@ def _run_text_sfx(payload: SFXGenPayload) -> dict[str, Any]:
 
 
 def _run_tangoflux_sfx(payload: SFXGenPayload) -> dict[str, Any]:
-    if _RELEASE_GPU_CB is not None:
-        _RELEASE_GPU_CB("tangoflux")
-    try:
-        from tangoflux import TangoFluxInference  # type: ignore
-    except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "git+https://github.com/declare-lab/TangoFlux.git"], check=True)
-        from tangoflux import TangoFluxInference  # type: ignore
-    import soundfile as sf  # type: ignore
-    import torch  # type: ignore
-
-    if payload.seed is not None:
-        torch.manual_seed(int(payload.seed))
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(int(payload.seed))
-
-    model = None
-    with tempfile.TemporaryDirectory(prefix="colab_tangoflux_") as td:
-        tmp = Path(td)
+    with _gpu_guard():
+        if _RELEASE_GPU_CB is not None:
+            _RELEASE_GPU_CB("tangoflux")
         try:
-            model = TangoFluxInference(name="declare-lab/TangoFlux")
-            audio = model.generate(payload.prompt.strip(), steps=50, duration=float(payload.duration_sec))
-            raw_wav = tmp / "raw.wav"
-            arr = audio.detach().cpu().numpy().T if hasattr(audio, "detach") else audio
-            sf.write(str(raw_wav), arr, 44100)
-            out_48 = _to_wav(raw_wav, tmp / "sfx_48k.wav", sample_rate=48000, channels=2)
-            wav_bytes = out_48.read_bytes()
-            dur = _wav_duration(out_48)
-        finally:
-            if model is not None:
-                del model
+            from tangoflux import TangoFluxInference  # type: ignore
+        except ImportError:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "git+https://github.com/declare-lab/TangoFlux.git"], check=True)
+            from tangoflux import TangoFluxInference  # type: ignore
+        import soundfile as sf  # type: ignore
+        import torch  # type: ignore
+
+        if payload.seed is not None:
+            torch.manual_seed(int(payload.seed))
             if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-    gc.collect()
+                torch.cuda.manual_seed_all(int(payload.seed))
+
+        model = None
+        with tempfile.TemporaryDirectory(prefix="colab_tangoflux_") as td:
+            tmp = Path(td)
+            try:
+                model = TangoFluxInference(name="declare-lab/TangoFlux")
+                audio = model.generate(payload.prompt.strip(), steps=50, duration=float(payload.duration_sec))
+                raw_wav = tmp / "raw.wav"
+                arr = audio.detach().cpu().numpy().T if hasattr(audio, "detach") else audio
+                sf.write(str(raw_wav), arr, 44100)
+                out_48 = _to_wav(raw_wav, tmp / "sfx_48k.wav", sample_rate=48000, channels=2)
+                wav_bytes = out_48.read_bytes()
+                dur = _wav_duration(out_48)
+            finally:
+                if model is not None:
+                    del model
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        gc.collect()
     return {
         "audio_wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
         "duration_sec": dur,
@@ -520,10 +550,35 @@ _ASYNC_JOBS: dict[str, dict[str, Any]] = {}
 _ASYNC_LOCK = threading.Lock()
 
 
+def _prune_async_jobs_locked() -> None:
+    """Evict expired or excess finished async jobs while retaining recent ones for safe retries."""
+    now = time.time()
+    finished = [
+        (jid, float(entry.get("_finished_at") or 0.0))
+        for jid, entry in _ASYNC_JOBS.items()
+        if entry.get("status") in ("done", "error")
+    ]
+    for jid, fin_at in finished:
+        if fin_at and (now - fin_at) > _ASYNC_JOB_TTL_SEC:
+            _ASYNC_JOBS.pop(jid, None)
+    remaining_finished = sorted(
+        [
+            (jid, float(entry.get("_finished_at") or 0.0))
+            for jid, entry in _ASYNC_JOBS.items()
+            if entry.get("status") in ("done", "error")
+        ],
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    for jid, _ in remaining_finished[_MAX_RETAINED_ASYNC_JOBS:]:
+        _ASYNC_JOBS.pop(jid, None)
+
+
 def _submit_async_job(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     jid = uuid.uuid4().hex[:16]
     with _ASYNC_LOCK:
-        _ASYNC_JOBS[jid] = {"job_id": jid, "status": "queued", "result": None, "error": None}
+        _prune_async_jobs_locked()
+        _ASYNC_JOBS[jid] = {"job_id": jid, "status": "queued", "result": None, "error": None, "_finished_at": 0.0}
 
     def _worker() -> None:
         with _ASYNC_LOCK:
@@ -531,23 +586,31 @@ def _submit_async_job(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         try:
             res = fn()
             with _ASYNC_LOCK:
-                _ASYNC_JOBS[jid].update(status="done", result=res, error=None)
+                _ASYNC_JOBS[jid].update(status="done", result=res, error=None, _finished_at=time.time())
         except Exception as exc:
+            err_msg = exc.detail if isinstance(exc, HTTPException) else str(exc)
             with _ASYNC_LOCK:
-                _ASYNC_JOBS[jid].update(status="error", error=str(exc)[:800])
+                _ASYNC_JOBS[jid].update(status="error", error=str(err_msg)[:800], _finished_at=time.time())
 
     threading.Thread(target=_worker, daemon=True).start()
     return {"job_id": jid, "status": "queued"}
 
 
-def build_media_router(verify_token: Callable[..., Any], release_gpu_cb: Callable[[str], None] | None = None) -> APIRouter:
+def build_media_router(
+    verify_token: Callable[..., Any],
+    release_gpu_cb: Callable[[str], None] | None = None,
+    gpu_lock: Any = None,
+) -> APIRouter:
     """Create FastAPI router exposing /v1/bgm, /v1/sfx, /v1/foley, /v1/enhance, and async /v1/jobs/*."""
-    global _RELEASE_GPU_CB
+    global _RELEASE_GPU_CB, _GPU_LOCK
     _RELEASE_GPU_CB = release_gpu_cb
+    _GPU_LOCK = gpu_lock
     router = APIRouter(tags=["media"])
 
     @router.post("/v1/jobs/bgm", dependencies=[Depends(verify_token)])
     def bgm_async_endpoint(payload: BGMGenPayload) -> dict[str, Any]:
+        if payload.ref_audio_b64.strip():
+            _decode_b64_or_400(payload.ref_audio_b64, "ref_audio_b64")
         return _submit_async_job(lambda: _run_ace_step(payload))
 
     @router.post("/v1/jobs/sfx", dependencies=[Depends(verify_token)])
@@ -557,18 +620,18 @@ def build_media_router(verify_token: Callable[..., Any], release_gpu_cb: Callabl
     @router.get("/v1/jobs/{job_id}", dependencies=[Depends(verify_token)])
     def job_status_endpoint(job_id: str) -> dict[str, Any]:
         with _ASYNC_LOCK:
+            _prune_async_jobs_locked()
             entry = _ASYNC_JOBS.get(job_id)
             if entry is None:
                 raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
-            snap = dict(entry)
-            if snap["status"] in ("done", "error"):
-                _ASYNC_JOBS.pop(job_id, None)
-        return snap
+            return {k: v for k, v in entry.items() if not k.startswith("_")}
 
     @router.post("/v1/bgm", dependencies=[Depends(verify_token)])
     def bgm_endpoint(payload: BGMGenPayload) -> dict[str, Any]:
         try:
             return _run_ace_step(payload)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)[:800]) from exc
 
@@ -576,6 +639,8 @@ def build_media_router(verify_token: Callable[..., Any], release_gpu_cb: Callabl
     def sfx_endpoint(payload: SFXGenPayload) -> dict[str, Any]:
         try:
             return _run_text_sfx(payload)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)[:800]) from exc
 
@@ -583,6 +648,8 @@ def build_media_router(verify_token: Callable[..., Any], release_gpu_cb: Callabl
     def foley_endpoint(payload: FoleyPayload) -> dict[str, Any]:
         try:
             return _run_mmaudio(payload)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)[:800]) from exc
 
@@ -590,6 +657,8 @@ def build_media_router(verify_token: Callable[..., Any], release_gpu_cb: Callabl
     def enhance_endpoint(payload: EnhancePayload) -> dict[str, Any]:
         try:
             return _run_resemble_enhance(payload)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)[:800]) from exc
 

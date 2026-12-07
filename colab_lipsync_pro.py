@@ -2,14 +2,76 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Callable
 
-LATENTSYNC_DIR = Path(os.environ.get("LATENTSYNC_DIR", "/content/LatentSync"))
-CODEFORMER_DIR = Path(os.environ.get("CODEFORMER_DIR", "/content/CodeFormer"))
+_WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
+LATENTSYNC_DIR = Path(os.environ.get("LATENTSYNC_DIR", str(_WORKER_ROOT / "LatentSync")))
+CODEFORMER_DIR = Path(os.environ.get("CODEFORMER_DIR", str(_WORKER_ROOT / "CodeFormer")))
+
+
+def _ensure_packages(specs: list[tuple[str, str]], report: Callable[[str], None], label: str) -> None:
+    """Install only missing Python packages, raising on failure instead of silently swallowing errors."""
+    missing = [pip_spec for mod_name, pip_spec in specs if importlib.util.find_spec(mod_name) is None]
+    if not missing:
+        return
+    report(f"กำลังติดตั้งแพ็กเกจเสริมสำหรับ {label}: {', '.join(missing[:5])}{'...' if len(missing) > 5 else ''}")
+    proc = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "--prefer-binary", *missing],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"pip install failed for {label} ({missing}): {(proc.stderr or proc.stdout)[-400:]}")
+
+
+def ensure_diffusers_compat(report: Callable[[str], None]) -> None:
+    """Ensure installed diffusers is importable with huggingface_hub (<1.0 required by transformers<4.58)."""
+    chk = subprocess.run(
+        [sys.executable, "-c", "import diffusers; from diffusers.utils import hub_utils"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if chk.returncode == 0:
+        return
+    report("กำลังปรับเวอร์ชัน diffusers ให้เข้ากับ huggingface_hub/transformers...")
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "pip", "install", "-q", "--prefer-binary",
+            "diffusers>=0.30.2,<0.37.0", "huggingface-hub>=0.34.0,<1.0", "transformers>=4.51.0,<4.58.0",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"diffusers compat pin failed: {(proc.stderr or proc.stdout)[-400:]}")
+
+
+def _patch_codeformer_torchvision(codeformer_dir: Path) -> None:
+    """Ensure CodeFormer bundled basicsr/version.py exists and patch torchvision >= 0.17 import."""
+    ver_py = codeformer_dir / "basicsr" / "version.py"
+    if ver_py.parent.is_dir() and not ver_py.is_file():
+        ver_py.write_text(
+            "__version__ = '1.3.4.9'\n__gitsha__ = 'unknown'\nversion_info = (1, 3, 4, 9)\n",
+            encoding="utf-8",
+        )
+    deg_py = codeformer_dir / "basicsr" / "data" / "degradations.py"
+    if not deg_py.is_file():
+        return
+    src = deg_py.read_text(encoding="utf-8", errors="ignore")
+    old = "from torchvision.transforms.functional_tensor import rgb_to_grayscale"
+    if old in src:
+        deg_py.write_text(
+            src.replace(old, "from torchvision.transforms.functional import rgb_to_grayscale"),
+            encoding="utf-8",
+        )
 
 
 def _detect_gpu_vram_gb() -> float:
@@ -45,14 +107,35 @@ def run_latentsync_job(
                 ["git", "clone", "--depth", "1", "https://github.com/bytedance/LatentSync.git", str(LATENTSYNC_DIR)],
                 check=True,
             )
-        subprocess.run(
-            [
-                sys.executable, "-m", "pip", "install", "-q",
-                "diffusers>=0.30.2", "accelerate", "transformers", "einops", "omegaconf",
-                "mediapipe", "insightface", "onnxruntime-gpu", "decord", "av", "huggingface_hub",
-            ],
-            check=False,
-        )
+
+    _ensure_packages(
+        [
+            ("diffusers", "diffusers>=0.30.2,<0.37.0"),
+            ("accelerate", "accelerate"),
+            ("transformers", "transformers>=4.51.0,<4.58.0"),
+            ("einops", "einops"),
+            ("omegaconf", "omegaconf"),
+            ("mediapipe", "mediapipe"),
+            ("insightface", "insightface"),
+            ("onnxruntime", "onnxruntime-gpu"),
+            ("decord", "decord"),
+            ("av", "av"),
+            ("kornia", "kornia"),
+            ("DeepCache", "DeepCache"),
+            ("python_speech_features", "python_speech_features"),
+            ("librosa", "librosa"),
+            ("ffmpeg", "ffmpeg-python"),
+            ("imageio", "imageio"),
+            ("imageio_ffmpeg", "imageio-ffmpeg"),
+            ("scenedetect", "scenedetect"),
+            ("lpips", "lpips"),
+            ("face_alignment", "face-alignment"),
+            ("huggingface_hub", "huggingface-hub>=0.34.0,<1.0"),
+        ],
+        report,
+        "LatentSync",
+    )
+    ensure_diffusers_compat(report)
 
     ckpt_dir = LATENTSYNC_DIR / "checkpoints"
     ckpt_path = ckpt_dir / "latentsync_unet.pt"
@@ -103,10 +186,26 @@ def restore_faces_codeformer(
                 ["git", "clone", "--depth", "1", "https://github.com/sczhou/CodeFormer.git", str(CODEFORMER_DIR)],
                 check=True,
             )
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-q", "basicsr", "facexlib", "lpips", "ffmpeg-python"],
-            check=False,
-        )
+
+    _patch_codeformer_torchvision(CODEFORMER_DIR)
+    # CodeFormer bundles its own ./basicsr package; avoid installing PyPI basicsr which breaks on Python 3.12+.
+    _ensure_packages(
+        [
+            ("lpips", "lpips"),
+            ("facexlib", "facexlib"),
+            ("ffmpeg", "ffmpeg-python"),
+            ("addict", "addict"),
+            ("yapf", "yapf"),
+            ("lmdb", "lmdb"),
+            ("scipy", "scipy"),
+            ("skimage", "scikit-image"),
+            ("yaml", "pyyaml"),
+            ("future", "future"),
+            ("gdown", "gdown"),
+        ],
+        report,
+        "CodeFormer",
+    )
 
     res_dir = out_mp4.parent / "codeformer_out"
     res_dir.mkdir(parents=True, exist_ok=True)

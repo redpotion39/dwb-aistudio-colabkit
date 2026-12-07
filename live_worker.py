@@ -1,6 +1,7 @@
 """Colab-side worker. Drive carries only addresses, shot data, pictures and receipts."""
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import shutil
@@ -14,7 +15,8 @@ from uuid import uuid4
 from live_recipe import RECIPE, T4_RECIPE, T4_WEIGHTS, WEIGHTS, checksum, gpu_profile, make_graph, media_paths
 import relay
 
-COMFY = Path("/content/dwbkit/ComfyUI")
+WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
+COMFY = WORKER_ROOT / "dwbkit" / "ComfyUI"
 API = "http://127.0.0.1:8188"
 
 
@@ -57,6 +59,50 @@ def install_comfy(recipe):
         raise RuntimeError("ต้องมี ffmpeg และ ffprobe ใน runtime")
 
 
+def _hf_token():
+    tok = (os.environ.get("HF_TOKEN") or "").strip()
+    if tok:
+        return tok
+    tok_file = WORKER_ROOT / ".hf_token"
+    if tok_file.is_file():
+        return tok_file.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def _download_with_resume(url, partial, expected_size, report, label):
+    """Resumable HTTP downloader with HF_TOKEN auth header and progress reporting."""
+    tok = _hf_token()
+    existing = partial.stat().st_size if partial.is_file() else 0
+    if existing > expected_size:
+        partial.unlink(missing_ok=True)
+        existing = 0
+
+    headers = {"User-Agent": "vdolab-worker/2.4"}
+    if tok and "huggingface.co" in url:
+        headers["Authorization"] = f"Bearer {tok}"
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+
+    req = Request(url, headers=headers)
+    with urlopen(req, timeout=180) as response:
+        status = getattr(response, "status", 200)
+        mode = "ab" if (existing > 0 and status == 206) else "wb"
+        downloaded = existing if mode == "ab" else 0
+        t0 = time.monotonic()
+        last_rep = 0.0
+        with partial.open(mode) as stream:
+            for block in iter(lambda: response.read(4 * 1024 * 1024), b""):
+                stream.write(block)
+                downloaded += len(block)
+                now = time.monotonic()
+                if now - last_rep >= 2.0 or downloaded >= expected_size:
+                    elapsed = max(0.1, now - t0)
+                    mbps = (downloaded - (existing if mode == "ab" else 0)) / (1024 * 1024) / elapsed
+                    pct = min(100.0, downloaded * 100.0 / max(1, expected_size))
+                    report(f"ดาวน์โหลด {label}: {pct:.1f}% ({downloaded / (1024**3):.2f}/{expected_size / (1024**3):.2f} GB, {mbps:.1f} MB/s)")
+                    last_rep = now
+
+
 def setup(report, recipe):
     weights = {relay.RECIPE: relay.WEIGHTS, T4_RECIPE: T4_WEIGHTS, RECIPE: WEIGHTS}[recipe]
     required = sum(size for name,_,_,size in weights if not (COMFY/"models"/name).is_file())
@@ -68,21 +114,19 @@ def setup(report, recipe):
             continue
         dest.parent.mkdir(parents=True,exist_ok=True)
         partial = dest.with_suffix(".part")
-        partial.unlink(missing_ok=True)
-        if shutil.disk_usage(dest.parent).free < size + 2*1024**3:
+        existing = partial.stat().st_size if partial.is_file() else 0
+        if shutil.disk_usage(dest.parent).free < max(0, size - existing) + 2*1024**3:
             raise RuntimeError("พื้นที่ runtime ไม่พอสำหรับ " + dest.name)
         report("ดาวน์โหลด " + dest.name)
-        hasher = hashlib.sha256()
-        with urlopen(url, timeout=120) as response, partial.open("wb") as stream:
-            for block in iter(lambda: response.read(4*1024**2), b""):
-                stream.write(block)
-                hasher.update(block)
-        if partial.stat().st_size != size or hasher.hexdigest() != digest:
+        _download_with_resume(url, partial, size, report, dest.name)
+        if partial.stat().st_size != size or checksum(partial) != digest:
+            partial.unlink(missing_ok=True)
             raise RuntimeError("ดาวน์โหลดไม่ครบหรือ SHA-256 ไม่ตรง " + dest.name)
         partial.replace(dest)
     report("เปิด ComfyUI ใน runtime")
     log = COMFY.parent/"comfy.log"
-    command = [sys.executable, "main.py", "--listen", "127.0.0.1", "--port", "8188", "--disable-auto-launch"]
+    listen_host = os.environ.get("COMFY_HOST", os.environ.get("WORKER_HOST", "127.0.0.1"))
+    command = [sys.executable, "main.py", "--listen", listen_host, "--port", "8188", "--disable-auto-launch"]
     if recipe == T4_RECIPE:
         command.extend(["--disable-pinned-memory", "--fp16-intermediates", "--disable-api-nodes",
                         "--reserve-vram", "0.9", "--fast-disk"])
@@ -91,7 +135,7 @@ def setup(report, recipe):
     try:
         for _ in range(150):
             if proc.poll() is not None:
-                raise RuntimeError("ComfyUI เปิดไม่ได้ ดู /content/dwbkit/comfy.log")
+                raise RuntimeError(f"ComfyUI เปิดไม่ได้ ดู {log}")
             try:
                 types = request("/object_info")
             except OSError:
@@ -132,7 +176,7 @@ def run_graph(workflow, prefix):
             time.sleep(3)
             continue
         if record.get("status",{}).get("status_str") == "error":
-            raise RuntimeError("ComfyUI render failed · ดูรายละเอียดใน /content/dwbkit/comfy.log")
+            raise RuntimeError(f"ComfyUI render failed · ดูรายละเอียดใน {COMFY.parent / 'comfy.log'}")
         clips = record.get("outputs",{}).get("movie",{}).get("gifs",[])
         for clip in reversed(clips):
             dest = (COMFY/"output"/clip["subfolder"]/clip["filename"]).resolve()

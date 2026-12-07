@@ -41,8 +41,12 @@ def gpu_profile(name):
     gpu = name.strip().upper()
     if gpu in ("T4", "TESLA T4", "NVIDIA T4", "NVIDIA TESLA T4"):
         return "t4"
+    if any(k in gpu for k in ("H100", "H200", "B200")):
+        return "h100"
+    if "A100" in gpu:
+        return "a100"
     if gpu in ("L4", "NVIDIA L4") or any(
-        k in gpu for k in ("5090", "5080", "4090", "4080", "A100", "H100", "H200", "B200", "L40", "A6000", "A5000", "A40", "V100", "RTX 6000")
+        k in gpu for k in ("5090", "5080", "4090", "4080", "L40", "A6000", "A5000", "A40", "V100", "RTX 6000")
     ):
         return "l4"
     raise ValueError(f"เลือก NVIDIA L4, T4 หรือ GPU >= 24GB เช่น RTX 5090/4090/A100/H100 (พบ {name.strip() or 'ไม่พบ GPU'})")

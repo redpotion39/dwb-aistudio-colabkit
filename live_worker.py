@@ -130,6 +130,8 @@ def setup(report, recipe):
     if recipe == T4_RECIPE:
         command.extend(["--disable-pinned-memory", "--fp16-intermediates", "--disable-api-nodes",
                         "--reserve-vram", "0.9", "--fast-disk"])
+    elif _detect_vram_mb() >= 68000:
+        command.append("--highvram")
     with log.open("wb") as stream:
         proc = subprocess.Popen(command, cwd=COMFY,stdout=stream,stderr=subprocess.STDOUT)
     try:
@@ -247,11 +249,23 @@ def session_folder(mount, session, relative, check_session):
     return base
 
 
+def _detect_vram_mb():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return int(float(out.splitlines()[0].strip())) if out else 0
+    except Exception:
+        return 0
+
+
 def detect_gpu():
     try:
         name = subprocess.check_output(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True)
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise ValueError("ไม่พบ GPU ใน Colab เลือก NVIDIA L4 หรือ T4 แล้วกด Run all") from exc
+        raise ValueError("ไม่พบ GPU ใน Colab เลือก NVIDIA A100, H100, L4 หรือ T4 แล้วกด Run all") from exc
     return gpu_profile(name)
 
 
@@ -261,7 +275,7 @@ def run_colab(session, relative="DWBKit", check_session=False):
     worker = uuid4().hex
     base = session_folder(Path("/content/drive/MyDrive"),session,relative,check_session)
     pulse = base/"workers"/(worker+".json")
-    status = dict(worker=worker, session=session, phase="setup", detail="เชื่อม Drive", gpu=gpu, upscale=gpu == "l4")
+    status = dict(worker=worker, session=session, phase="setup", detail="เชื่อม Drive", gpu=gpu, upscale=gpu != "t4")
     stopped = threading.Event()
 
     def heartbeat():

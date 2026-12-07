@@ -276,6 +276,16 @@ class H3TunnelIntegrationTests(unittest.TestCase):
             else:
                 os.environ["BSTUDIO_ROOT"] = prev_bs
 
+        # 7. Verify GPU profile detection for T4, L4, A100, H100, and unsupported GPUs.
+        import live_recipe
+        self.assertEqual(live_recipe.gpu_profile("Tesla T4"), "t4")
+        self.assertEqual(live_recipe.gpu_profile("NVIDIA L4"), "l4")
+        self.assertEqual(live_recipe.gpu_profile("NVIDIA A100-SXM4-40GB"), "a100")
+        self.assertEqual(live_recipe.gpu_profile("NVIDIA A100-SXM4-80GB"), "a100")
+        self.assertEqual(live_recipe.gpu_profile("NVIDIA H100 80GB HBM3"), "h100")
+        with self.assertRaises(ValueError):
+            live_recipe.gpu_profile("CPU")
+
 
 if __name__ == "__main__":
     unittest.main()

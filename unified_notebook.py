@@ -36,6 +36,9 @@ HEX32 = re.compile(r"^[a-f0-9]{32}$")
 
 _Q: queue.Queue[str] = queue.Queue()
 _STATE_LOCK = threading.Lock()
+_COMFY_LOCK = threading.Lock()
+_COMFY_PROC = None
+_COMFY_LOADED = None
 _WORKER_STARTED = False
 _CURRENT = {"job": None, "detail": "", "phase": "ready"}
 _RELEASE_GPU_CB = None
@@ -110,7 +113,7 @@ def detect_h3_profile() -> tuple[bool, str | None, bool, str]:
             import live_recipe
             try:
                 prof = live_recipe.gpu_profile(gpu_name)
-                return True, prof, (prof == "l4"), gpu_name
+                return True, prof, (prof != "t4"), gpu_name
             except ValueError as exc:
                 return False, None, False, f"{gpu_name} ({exc})"
     except Exception:
@@ -142,6 +145,33 @@ def h3_health_fields() -> dict:
         "h3_job": cur["job"],
         "h3_detail": cur["detail"],
     }
+
+
+def release_h3_comfy() -> bool:
+    """Terminate idle ComfyUI process so audio/lip-sync models do not OOM on L4/T4."""
+    global _COMFY_PROC, _COMFY_LOADED
+    with _STATE_LOCK:
+        if _CURRENT.get("phase") == "rendering":
+            return False
+    with _COMFY_LOCK:
+        proc = _COMFY_PROC
+        if proc is None:
+            _COMFY_LOADED = None
+            return False
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+        _COMFY_PROC = None
+        _COMFY_LOADED = None
+    import gc
+    gc.collect()
+    return True
 
 
 def _worker_loop() -> None:
@@ -443,6 +473,8 @@ def _release_gpu_models(keep: str = "") -> None:
     """Evict competing GPU models before loading heavy T4 workloads (MuseTalk/VoxCPM2/IndexTTS-2/RoFormer/WhisperX/H3)."""
     global _ASR_MODEL, _STEM_SESSION
     import gc
+    if keep != "h3":
+        release_h3_comfy()
     if keep != "asr":
         _ASR_MODEL = None
     if keep != "mdx":

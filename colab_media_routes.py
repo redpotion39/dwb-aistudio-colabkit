@@ -457,7 +457,10 @@ def _run_resemble_enhance(payload: EnhancePayload) -> dict[str, Any]:
 def _run_text_sfx(payload: SFXGenPayload) -> dict[str, Any]:
     engine = (payload.engine or "auto").strip().lower()
     if engine == "tangoflux":
-        return _run_tangoflux_sfx(payload)
+        try:
+            return _run_tangoflux_sfx(payload)
+        except Exception as exc:
+            print(f"[sfx] TangoFlux unavailable ({exc}); falling back to MMAudio text-SFX", flush=True)
     with _gpu_guard():
         if _RELEASE_GPU_CB is not None:
             _RELEASE_GPU_CB("mmaudio")
@@ -511,7 +514,14 @@ def _run_tangoflux_sfx(payload: SFXGenPayload) -> dict[str, Any]:
         try:
             from tangoflux import TangoFluxInference  # type: ignore
         except ImportError:
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "git+https://github.com/declare-lab/TangoFlux.git"], check=True)
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "git+https://github.com/declare-lab/TangoFlux.git"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"TangoFlux install failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-300:]}")
             from tangoflux import TangoFluxInference  # type: ignore
         import soundfile as sf  # type: ignore
         import torch  # type: ignore

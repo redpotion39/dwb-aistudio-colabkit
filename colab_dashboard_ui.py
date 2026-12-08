@@ -587,7 +587,7 @@ DASHBOARD_HTML = r"""<!doctype html>
           <button class="engine-pill" data-eng="sfx" onclick="selectStudioEngine('sfx')">SFX TangoFlux</button>
           <button class="engine-pill" data-eng="image" onclick="selectStudioEngine('image')">Qwen Image / Edit</button>
           <button class="engine-pill" data-eng="tela" onclick="selectStudioEngine('tela')">Tela INT4 Video</button>
-          <button class="engine-pill" data-eng="lipsync" onclick="selectStudioEngine('lipsync')">MuseTalk Lip-Sync</button>
+          <button class="engine-pill" data-eng="lipsync" onclick="selectStudioEngine('lipsync')">LatentSync v1.6 Lip-Sync</button>
           <button class="engine-pill" data-eng="rife" onclick="selectStudioEngine('rife')">RIFE 30/60fps</button>
         </div>
 
@@ -1368,7 +1368,7 @@ function renderStudioForm() {
     sfx: ["SFX TangoFlux / MMAudio", "POST /v1/jobs/sfx"],
     image: ["Qwen Image / Edit (1K/2K)", "POST /v1/jobs/image"],
     tela: ["Tela INT4 AnyFlow2 Video", "POST /v1/tela/jobs"],
-    lipsync: ["MuseTalk 1.5 Lip-Sync", "POST /v1/lipsync"],
+    lipsync: ["LatentSync v1.6 Lip-Sync (512px)", "POST /v1/lipsync"],
     rife: ["RIFE v4.26 FPS Upscale", "POST /v1/jobs/rife"]
   };
   document.getElementById("studioFormTitle").textContent = titleMap[e][0];
@@ -1443,8 +1443,8 @@ function renderStudioForm() {
         </div>
       </div>
       <div class="form-row">
-        <div class="field"><label>Engine</label><select id="f_ls_eng" class="select"><option value="musetalk">MuseTalk v1.5</option><option value="latentsync">LatentSync v1.6</option></select></div>
-        <div class="field"><label>FPS</label><input id="f_fps" class="input mono" type="number" value="24" min="15" max="60" /></div>
+        <div class="field"><label>Engine</label><select id="f_ls_eng" class="select"><option value="latentsync" selected>LatentSync v1.6 (512px · Recommended)</option><option value="musetalk">MuseTalk v1.5 (Fast 256px)</option></select></div>
+        <div class="field"><label>FPS</label><input id="f_fps" class="input mono" type="number" value="25" min="15" max="60" /></div>
       </div>`;
   } else if (e === "rife") {
     box.innerHTML = `
@@ -1754,12 +1754,12 @@ function renderEngines() {
       title: "Lip-Sync & Post-Processing",
       items: [
         {
-          name: "MuseTalk v1.5 & LatentSync v1.6",
-          sub: "Audio-driven facial lip synchronization with optional face restoration",
+          name: "LatentSync v1.6 (512px) & MuseTalk v1.5",
+          sub: "High-res 512px diffusion lip-sync (default) + MuseTalk fast fallback + CodeFormer",
           badge: statusBadge(wl.lipsync_supported, wl.lipsync_phase === "running"),
-          vram: "~6-9 GB",
-          tags: ["musetalk", "latentsync", "CodeFormer"],
-          cli: `python run_pipeline.py --url "${base}" --token "${tok}" --clips C14 --lipsync musetalk`,
+          vram: "~8-12 GB",
+          tags: ["latentsync (512px)", "musetalk", "CodeFormer"],
+          cli: `python run_pipeline.py --url "${base}" --token "${tok}" --clips C14 --lipsync latentsync`,
           curl: `curl -X GET "${base}/v1/lipsync/status" -H "X-BDUB-Token: ${tok}"`
         },
         {

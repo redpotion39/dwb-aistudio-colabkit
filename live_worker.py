@@ -69,11 +69,6 @@ def _venv_python(venv_dir: Path) -> Path:
     return win_py if win_py.is_file() else (venv_dir / "bin" / "python")
 
 
-def _venv_python(venv_dir: Path) -> Path:
-    win_py = venv_dir / "Scripts" / "python.exe"
-    return win_py if win_py.is_file() else (venv_dir / "bin" / "python")
-
-
 def _probe_venv(py: Path, expr: str = "import pip") -> bool:
     if not py.is_file():
         return False

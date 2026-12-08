@@ -241,7 +241,7 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
             "MiniMaxH3MotionContextLoadLatent",
             latent_path=f"kit_latents/{lat_key}",
             clip_index=clip_idx,
-            stock_format=False,
+            stock_format=True,
             folder="output",
         )
         add("split_sigmas", "SplitSigmas", sigmas=sigmas, step=6)
@@ -266,9 +266,9 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         zero_mask = add("audio_lock_mask", "SolidMask", value=0.0, width=64, height=64)
         locked_audio = add("audio_lock", "SetLatentNoiseMask", samples=["sep_av", 1], mask=zero_mask)
         concat_av = add("concat_av", "LTXVConcatAVLatent", video_latent=up_video, audio_latent=locked_audio)
-        latent = add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
-                     sigmas=["split_sigmas", 1], latent_image=concat_av)
-        images = add("frames", "VAEDecode", vae=vae, samples=latent)
+        add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
+            sigmas=["split_sigmas", 1], latent_image=concat_av)
+        images = add("frames", "VAEDecode", vae=vae, samples=["sample_2x", 1])
         audio = add("sound", "VAEDecodeAudio", vae=av, samples=["sep_av", 1])
     elif recipe == SEVEN_PLUS_ONE_RECIPE:
         split = add("split_sigmas", "SplitSigmas", sigmas=sigmas, step=7)
@@ -295,9 +295,9 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         zero_mask = add("audio_lock_mask", "SolidMask", value=0.0, width=64, height=64)
         locked_audio = add("audio_lock", "SetLatentNoiseMask", samples=["sep_av", 1], mask=zero_mask)
         concat_av = add("concat_av", "LTXVConcatAVLatent", video_latent=up_video, audio_latent=locked_audio)
-        latent = add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
-                     sigmas=["split_sigmas", 1], latent_image=concat_av)
-        images = add("frames", "VAEDecode", vae=vae, samples=latent)
+        add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
+            sigmas=["split_sigmas", 1], latent_image=concat_av)
+        images = add("frames", "VAEDecode", vae=vae, samples=["sample_2x", 1])
         audio = add("sound", "VAEDecodeAudio", vae=av, samples=["sep_av", 1])
     else:
         latent = add("sample", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler, sigmas=sigmas,

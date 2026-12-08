@@ -6,6 +6,8 @@ import re
 
 RECIPE = "redcraft_redmix_8-native-v1"
 SEVEN_PLUS_ONE_RECIPE = "redcraft_redmix_8-7plus1-v1"
+DRAFT_544_RECIPE = "redcraft_redmix_8-draft544-v1"
+FINISH_1088_RECIPE = "redcraft_redmix_8-finish1088-v1"
 T4_RECIPE = "redcraft_redmix_8-t4-preview-v1"
 T4_MAX_SECONDS = 5
 FPS = 24
@@ -20,6 +22,7 @@ T4_ENCODER = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
 AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
 LATENT_UPSCALER = "minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors"
+REFINER_2K_LORA = "minimax_h3_open_regenerate_2k_refiner_rank_16_bf16.safetensors"
 # (relative Comfy model path, upstream URL, SHA-256, bytes)
 WEIGHTS = [
     ("diffusion_models/"+CHECKPOINT, "https://huggingface.co/jasperz111/redcraft-minimax-h3-a2a-redmix/resolve/2683d51a7ab645bbc2098d551dd52069c0b73c32/"+CHECKPOINT,
@@ -39,6 +42,18 @@ SEVEN_PLUS_ONE_WEIGHTS = [
         "https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/" + LATENT_UPSCALER,
         "f35307b93a19415acf1ec544148592f2a9c76c67421db5ee41fdfbe6360ecf44",
         364309288,
+    ),
+]
+
+
+# Finish 1088p from saved 544p latent (LBH 2D 2x + Kijai 2K Refiner LoRA + final 2 steps + FP16 VAE).
+FINISH_1088_WEIGHTS = [
+    *SEVEN_PLUS_ONE_WEIGHTS,
+    (
+        "loras/" + REFINER_2K_LORA,
+        "https://huggingface.co/Kijai/MiniMax-H3-experimental/resolve/main/loras/" + REFINER_2K_LORA,
+        "add559cd92e2b17b42ac080516b476df120903e485fc98add4538e0217820fbd",
+        155133472,
     ),
 ]
 
@@ -139,6 +154,8 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         return [name, 0]
 
     model = add("checkpoint", "UNETLoader", unet_name=CHECKPOINT, weight_dtype="default")
+    if recipe == FINISH_1088_RECIPE:
+        model = add("refiner_lora", "LoraLoaderModelOnly", model=model, lora_name=REFINER_2K_LORA, strength_model=0.85)
     if recipe == T4_RECIPE:
         model = add("chunk_feed_forward", "MiniMaxChunkFeedForward", model=model, chunks=16, seq_threshold=4096)
     else:
@@ -189,11 +206,71 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         if last:
             positive = add("endframe", "MiniMaxH3AddGuide", positive=positive, latent=["condition",1],
                            frame_idx=max(1, frames - 1), vae=vae, image=closing)
+    if recipe == DRAFT_544_RECIPE and raw.get("prev_clip_index"):
+        prev_key = re.sub(r"[^a-zA-Z0-9_-]", "_", str(raw.get("latent_key") or job_id))[:48]
+        prev_lat = add(
+            "load_prev_latent",
+            "MiniMaxH3MotionContextLoadLatent",
+            latent_path=f"kit_latents/{prev_key}",
+            clip_index=int(raw["prev_clip_index"]),
+            stock_format=False,
+            folder="output",
+        )
+        add(
+            "motion_ctx",
+            "MiniMaxH3MotionContext",
+            conditioning=positive,
+            vae=vae,
+            latent=["condition", 1],
+            context_latent=prev_lat,
+            audio_vae=av,
+            context_length="22",
+            audio_context_length=18,
+        )
+        positive = ["motion_ctx", 0]
+
     guide = add("guider", "BasicGuider", model=shifted, conditioning=positive)
     noise = add("noise", "RandomNoise", noise_seed=seed)
     sampler = add("sampler", "KSamplerSelect", sampler_name="euler")
     sigmas = add("schedule", "BasicScheduler", model=shifted, scheduler="simple", steps=8, denoise=1.0)
-    if recipe == SEVEN_PLUS_ONE_RECIPE:
+    if recipe == FINISH_1088_RECIPE:
+        lat_key = re.sub(r"[^a-zA-Z0-9_-]", "_", str(raw.get("latent_key") or job_id))[:48]
+        clip_idx = int(raw.get("clip_index") or 1)
+        saved_lat = add(
+            "load_saved_latent",
+            "MiniMaxH3MotionContextLoadLatent",
+            latent_path=f"kit_latents/{lat_key}",
+            clip_index=clip_idx,
+            stock_format=False,
+            folder="output",
+        )
+        add("split_sigmas", "SplitSigmas", sigmas=sigmas, step=6)
+        add("sep_av", "LTXVSeparateAVLatent", av_latent=saved_lat)
+        up_video = add(
+            "latent_up2x",
+            "MinimaxH3LatentUpscalerNode2D",
+            latent=["sep_av", 0],
+            model_name=LATENT_UPSCALER,
+            mode="scale by multiplier",
+            **{
+                "mode.scale": 2.0,
+                "sharpness": 1,
+                "align": 32,
+                "temporal_chunking": "chunked",
+                "temporal_chunking.chunk_frames": 32,
+                "force_unload": True,
+                "device": "cuda",
+                "precision": "bf16",
+            },
+        )
+        zero_mask = add("audio_lock_mask", "SolidMask", value=0.0, width=64, height=64)
+        locked_audio = add("audio_lock", "SetLatentNoiseMask", samples=["sep_av", 1], mask=zero_mask)
+        concat_av = add("concat_av", "LTXVConcatAVLatent", video_latent=up_video, audio_latent=locked_audio)
+        latent = add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
+                     sigmas=["split_sigmas", 1], latent_image=concat_av)
+        images = add("frames", "VAEDecode", vae=vae, samples=latent)
+        audio = add("sound", "VAEDecodeAudio", vae=av, samples=["sep_av", 1])
+    elif recipe == SEVEN_PLUS_ONE_RECIPE:
         split = add("split_sigmas", "SplitSigmas", sigmas=sigmas, step=7)
         add("sample", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
             sigmas=["split_sigmas", 0], latent_image=["condition", 1])
@@ -225,6 +302,11 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
     else:
         latent = add("sample", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler, sigmas=sigmas,
                      latent_image=["condition",1])
+        if recipe == DRAFT_544_RECIPE:
+            lat_key = re.sub(r"[^a-zA-Z0-9_-]", "_", str(raw.get("latent_key") or job_id))[:48]
+            clip_idx = int(raw.get("clip_index") or 1)
+            add("save_latent", "MiniMaxH3MotionContextSaveLatent",
+                latent=["sample", 1], filename_prefix=f"kit_latents/{lat_key}/clip", clip_index=clip_idx)
         if loop_cfg and recipe != T4_RECIPE:
             add("loop_decode", "MiniMaxH3LoopDecode", samples=latent, vae=vae, audio_vae=av, pad_clips=loop_pad)
             images = ["loop_decode", 0]
@@ -232,6 +314,11 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         else:
             images = add("frames", "VAEDecode", vae=vae, samples=latent)
             audio = add("sound", "VAEDecodeAudio", vae=av, samples=latent)
+        if recipe == DRAFT_544_RECIPE and raw.get("prev_clip_index"):
+            add("trim_seam", "MiniMaxH3MotionContextTrim",
+                images=images, audio=audio, trim_frames=["motion_ctx", 1], fps=FPS, match_tail=True)
+            images = ["trim_seam", 0]
+            audio = ["trim_seam", 1]
     add("movie", "VHS_VideoCombine", images=images, audio=audio, frame_rate=FPS, loop_count=0,
         filename_prefix="kit_"+job_id, format="video/h264-mp4", pix_fmt="yuv420p", crf=9,
         save_metadata=False, trim_to_audio=False, pingpong=False, save_output=True)

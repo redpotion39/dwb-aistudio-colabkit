@@ -732,7 +732,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         <button class="btn btn-sm" onclick="copyCurrentPath()">Copy Path</button>
         <button id="lbDelBtn" class="btn btn-sm btn-danger" onclick="deleteCurrentOutput()">Delete</button>
       </div>
-      <a id="lbDownloadBtn" class="btn btn-sm btn-primary" download>Download</a>
+      <button id="lbDownloadBtn" class="btn btn-sm btn-primary" onclick="downloadCurrentOutput()">Download</button>
     </div>
   </div>
 </div>
@@ -1154,7 +1154,7 @@ function buildMediaCardHtml(item, idxInList, compact = false) {
         </div>
         <div class="media-actions">
           <button class="btn btn-sm btn-cyan" onclick="openLightboxByRel('${safeRel}')">Preview</button>
-          <a class="btn btn-sm" href="${esc(dlUrl)}" download="${esc(item.name)}">DL</a>
+          <button class="btn btn-sm" onclick="downloadOutput('${safeRel}', '${esc(item.name).replace(/'/g, "\\'")}')">DL</button>
           ${compact ? "" : `<button class="btn btn-sm btn-ghost" onclick="sendToStudio('${safeRel}','${kind}')">Studio</button>`}
           ${compact ? "" : `<button class="btn btn-sm btn-ghost" onclick="copyText('${safeRel}')">Copy</button>`}
           ${compact ? "" : `<button class="btn btn-sm btn-danger" onclick="deleteOutput('${safeRel}')">Del</button>`}
@@ -1228,9 +1228,6 @@ function renderLightbox() {
 
   document.getElementById("lbTitle").textContent = item.name;
   document.getElementById("lbMeta").textContent = `${item.group} · ${item.ext.toUpperCase()} · ${item.size_mb} MB · (${STATE.lbIndex + 1}/${pool.length})`;
-  const dl = document.getElementById("lbDownloadBtn");
-  dl.href = dlUrl;
-  dl.setAttribute("download", item.name);
 
   const body = document.getElementById("lbBody");
   if (kind === "image") {
@@ -1295,9 +1292,36 @@ async function deleteOutput(rel) {
   }
 }
 
+async function downloadBlobFromApi(url, filename) {
+  try {
+    toast("Downloading " + filename + "...");
+    const res = await apiFetch(url);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+  } catch (err) {
+    toast("Download failed: " + (err.message || err), "err");
+  }
+}
+
+function downloadOutput(rel, name) {
+  downloadBlobFromApi("/v1/dashboard/outputs/file?path=" + encodeURIComponent(rel), name || rel.split("/").pop());
+}
+
+function downloadCurrentOutput() {
+  const it = currentLbItem();
+  if (it) downloadOutput(it.rel, it.name);
+}
+
 function downloadAllZip() {
-  const url = mediaUrl("/v1/dashboard/outputs/zip", "");
-  window.open("/v1/dashboard/outputs/zip" + (STATE.token ? "?token=" + encodeURIComponent(STATE.token) : ""), "_blank");
+  downloadBlobFromApi("/v1/dashboard/outputs/zip", "vdolab_outputs.zip");
 }
 
 function copyText(txt) {
@@ -1397,12 +1421,13 @@ function renderStudioForm() {
         <div class="field"><label>Preset</label><select id="f_preset" class="select"><option value="anyflow2_4step">AnyFlow2 4-Step (Recommended)</option><option value="anyflow2_6step">AnyFlow2 6-Step (HQ)</option><option value="pika_lcm">Pika LCM</option></select></div>
         <div class="field"><label>Duration / Megapixels</label><div style="display:flex;gap:6px;"><select id="f_sec" class="select"><option value="4">4s</option><option value="5" selected>5s</option><option value="6">6s</option></select><select id="f_mp" class="select"><option value="0.92" selected>0.92 MP (736x1312)</option><option value="0.5">0.50 MP (544p)</option></select></div></div>
       </div>
-      <div class="field"><label>Reference Image (Subject 1)</label>
+      <div class="field"><label>Reference Image (Subject 1 / Loop Anchor)</label>
         <div class="picker-box">
           <select id="f_pick_img" class="select">${outputOptionsHtml("image", STATE.studioPreselect.image)}</select>
           <input id="f_file_img" type="file" accept="image/*" class="input" />
         </div>
-      </div>`;
+      </div>
+      <div class="field"><label><input id="f_tela_loop" type="checkbox" /> Seamless Loop (FL2VA: First Frame = Last Frame, uses Pika LCM)</label></div>`;
   } else if (e === "lipsync") {
     box.innerHTML = `
       <div class="field"><label>Source Video (.mp4)</label>
@@ -1589,14 +1614,18 @@ async function runStudioJob(ev) {
       renderStudioSavedResult(saved, "image");
     } else if (e === "tela") {
       const refB64 = await resolveInputB64("f_pick_img", "f_file_img");
+      const isLoop = !!(document.getElementById("f_tela_loop") && document.getElementById("f_tela_loop").checked);
+      if (isLoop && !refB64) throw new Error("Seamless Loop (FL2VA) requires a Reference Image");
       const payload = {
-        mode: refB64 ? "ref2va" : "t2va",
+        mode: isLoop ? "fl2va" : (refB64 ? "ref2va" : "t2va"),
         prompt: document.getElementById("f_prompt").value,
-        preset: document.getElementById("f_preset").value,
+        preset: isLoop ? "pika_lcm" : document.getElementById("f_preset").value,
         seconds: parseInt(document.getElementById("f_sec").value || "5", 10),
         megapixels: parseFloat(document.getElementById("f_mp").value || "0.92"),
         aspect_ratio: "9:16",
-        ref_images_b64: refB64 ? [refB64] : []
+        ref_images_b64: (!isLoop && refB64) ? [refB64] : [],
+        first_frame_b64: isLoop ? refB64 : null,
+        last_frame_b64: isLoop ? refB64 : null
       };
       const sub = await (await apiFetch("/v1/tela/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })).json();
       const jid = sub.job_id || sub.id;

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import mimetypes
 import os
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -306,6 +308,11 @@ class HFTokenBody(BaseModel):
     token: str = Field(min_length=4)
 
 
+class SaveOutputBody(BaseModel):
+    filename: str = Field(min_length=1, max_length=160)
+    data_b64: str = Field(min_length=4)
+
+
 def dashboard_health_fields() -> dict[str, Any]:
     return {"dashboard_supported": True, "dashboard_path": "/dashboard"}
 
@@ -373,12 +380,12 @@ def build_dashboard_router(
         queue_jobs: list[dict[str, Any]] = list(worker_live.get("queue_jobs") or [])
         seen_jids = {str(j.get("id") or "") for j in queue_jobs}
 
-        # Collect live Tela, RIFE, Image, Media, and H3 jobs so Overview Queue shows everything running
+        # Collect live Tela, RIFE, Image, Media (BGM/SFX), LipSync, and H3 jobs so Overview Queue shows everything running
         for mod_name, dict_attr, kind in (
             ("colab_tela_routes", "_TELA_JOBS", "TELA"),
             ("colab_rife_routes", "_RIFE_JOBS", "RIFE"),
             ("colab_image_routes", "_IMAGE_JOBS", "IMAGE"),
-            ("colab_media_routes", "_MEDIA_JOBS", "AUDIO"),
+            ("colab_media_routes", "_ASYNC_JOBS", "AUDIO"),
         ):
             mod = sys.modules.get(mod_name)
             store = getattr(mod, dict_attr, None) if mod is not None else None
@@ -392,13 +399,39 @@ def build_dashboard_router(
                     queue_jobs.append({
                         "id": str(jid),
                         "kind": kind,
-                        "shot": str(rec.get("mode") or rec.get("target_fps") or rec.get("kind") or jid),
+                        "shot": str(rec.get("mode") or rec.get("target_fps") or rec.get("kind") or jid[:8]),
                         "recipe": str(rec.get("checkpoint") or rec.get("stage") or kind.lower()),
                         "status": norm_st,
                         "detail": str(rec.get("detail") or rec.get("stage") or rec.get("error") or ""),
                         "bytes": int(rec.get("size_bytes") or 0),
                         "created_at": float(rec.get("created_at") or 0.0),
                     })
+
+        ls_mod = sys.modules.get("colab_lipsync_routes")
+        ls_dir = getattr(ls_mod, "LIPSYNC_JOBS_DIR", None) if ls_mod is not None else None
+        if ls_dir and Path(ls_dir).is_dir():
+            import json as _json
+            for st_f in sorted(Path(ls_dir).glob("*/status.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:10]:
+                try:
+                    rec = _json.loads(st_f.read_text(encoding="utf-8"))
+                    jid = str(rec.get("id") or st_f.parent.name)
+                    if jid in seen_jids:
+                        continue
+                    seen_jids.add(jid)
+                    raw_st = str(rec.get("status") or "queued")
+                    norm_st = "done" if raw_st in ("completed", "done") else ("failed" if raw_st in ("failed", "error") else raw_st)
+                    queue_jobs.append({
+                        "id": jid,
+                        "kind": "LIPSYNC",
+                        "shot": str(rec.get("engine") or "musetalk"),
+                        "recipe": str(rec.get("phase") or "lipsync"),
+                        "status": norm_st,
+                        "detail": str(rec.get("detail") or rec.get("error") or ""),
+                        "bytes": int(rec.get("bytes") or 0),
+                        "created_at": float(st_f.stat().st_mtime),
+                    })
+                except Exception:
+                    pass
 
         h3_jobs_dir = root / "dwbkit" / "jobs"
         if h3_jobs_dir.is_dir():
@@ -531,6 +564,59 @@ def build_dashboard_router(
             if rel == path:
                 return FileResponse(str(src), filename=src.name)
         raise HTTPException(status_code=404, detail="Output file not found")
+
+    @router.delete("/v1/dashboard/outputs/file", dependencies=[Depends(verify_token)])
+    def delete_output_file(path: str):
+        for src, rel in _collect_output_files():
+            if rel == path:
+                try:
+                    src.unlink(missing_ok=True)
+                    return {"ok": True, "deleted": rel}
+                except Exception as exc:
+                    raise HTTPException(status_code=500, detail=f"Failed to delete file: {exc}") from exc
+        raise HTTPException(status_code=404, detail="Output file not found")
+
+    @router.get("/v1/dashboard/outputs/b64", dependencies=[Depends(verify_token)])
+    def read_output_file_b64(path: str):
+        for src, rel in _collect_output_files():
+            if rel == path:
+                if src.stat().st_size > 120 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="File too large for base64 transfer (>120 MB)")
+                mime, _ = mimetypes.guess_type(src.name)
+                return {
+                    "ok": True,
+                    "rel": rel,
+                    "name": src.name,
+                    "mime": mime or "application/octet-stream",
+                    "data_b64": base64.b64encode(src.read_bytes()).decode("ascii"),
+                }
+        raise HTTPException(status_code=404, detail="Output file not found")
+
+    @router.post("/v1/dashboard/outputs/save", dependencies=[Depends(verify_token)])
+    def save_studio_output(body: SaveOutputBody):
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(body.filename).name).strip("._")
+        if not safe_name or "." not in safe_name:
+            raise HTTPException(status_code=400, detail="Invalid filename")
+        ext = Path(safe_name).suffix.lower()
+        if ext not in (".mp4", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".wav", ".mp3", ".flac", ".ogg", ".m4a"):
+            raise HTTPException(status_code=400, detail=f"Unsupported extension: {ext}")
+        raw_b64 = body.data_b64.strip()
+        if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(raw_b64)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}") from exc
+        out_dir = _worker_root() / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dest = out_dir / safe_name
+        dest.write_bytes(raw_bytes)
+        return {
+            "ok": True,
+            "name": dest.name,
+            "rel": f"outputs/{dest.name}",
+            "size_mb": round(len(raw_bytes) / (1024**2), 2),
+        }
 
     @router.get("/v1/dashboard/outputs/preview")
     def preview_output_file(request: Request, path: str, token: str = ""):

@@ -161,6 +161,25 @@ class TestV24Features(unittest.TestCase):
                 self.assertEqual(zr.status_code, 200)
                 with zipfile.ZipFile(io.BytesIO(zr.content), "r") as zf:
                     self.assertIn("outputs/images/sample.png", zf.namelist())
+
+                # Quick Studio save -> read b64 -> delete round-trip
+                import base64
+                sv = tc.post(
+                    "/v1/dashboard/outputs/save",
+                    headers=hdr,
+                    json={"filename": "studio_test.wav", "data_b64": base64.b64encode(b"RIFFtest").decode("ascii")},
+                )
+                self.assertEqual(sv.status_code, 200)
+                saved_rel = sv.json()["rel"]
+                self.assertEqual(saved_rel, "outputs/studio_test.wav")
+
+                b64r = tc.get("/v1/dashboard/outputs/b64", headers=hdr, params={"path": saved_rel})
+                self.assertEqual(b64r.status_code, 200)
+                self.assertEqual(base64.b64decode(b64r.json()["data_b64"]), b"RIFFtest")
+
+                dlr = tc.delete("/v1/dashboard/outputs/file", headers=hdr, params={"path": saved_rel})
+                self.assertEqual(dlr.status_code, 200)
+                self.assertEqual(tc.get("/v1/dashboard/outputs/b64", headers=hdr, params={"path": saved_rel}).status_code, 404)
             finally:
                 if prev is None:
                     os.environ.pop("WORKER_ROOT", None)

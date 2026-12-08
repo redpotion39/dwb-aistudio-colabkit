@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 RECIPE = "redcraft_redmix_8-native-v1"
+SEVEN_PLUS_ONE_RECIPE = "redcraft_redmix_8-7plus1-v1"
 T4_RECIPE = "redcraft_redmix_8-t4-preview-v1"
 T4_MAX_SECONDS = 5
 FPS = 24
@@ -18,6 +19,7 @@ ENCODER = "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors"
 T4_ENCODER = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
 AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
+LATENT_UPSCALER = "minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors"
 # (relative Comfy model path, upstream URL, SHA-256, bytes)
 WEIGHTS = [
     ("diffusion_models/"+CHECKPOINT, "https://huggingface.co/jasperz111/redcraft-minimax-h3-a2a-redmix/resolve/2683d51a7ab645bbc2098d551dd52069c0b73c32/"+CHECKPOINT,
@@ -26,6 +28,18 @@ WEIGHTS = [
      "a166c7bbbe66a22065159e478335fee4a633c4a3e3bb34c8e8ac4cc91bf4996f", 15683129587),
     ("vae/"+VIDEO_VAE, CORE+"vae/"+VIDEO_VAE, "7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522", 5207808496),
     ("vae/"+AUDIO_VAE, CORE+"vae/"+AUDIO_VAE, "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48", 605254808),
+]
+
+
+# 7+1 latent upscale 2x (7 steps at 0.5MP -> LBH 2D 2x latent upscale -> 1 step at ~1080p + FP16 VAE).
+SEVEN_PLUS_ONE_WEIGHTS = [
+    *WEIGHTS,
+    (
+        "latent_upscale_models/" + LATENT_UPSCALER,
+        "https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/" + LATENT_UPSCALER,
+        "f35307b93a19415acf1ec544148592f2a9c76c67421db5ee41fdfbe6360ecf44",
+        364309288,
+    ),
 ]
 
 
@@ -179,15 +193,45 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
     noise = add("noise", "RandomNoise", noise_seed=seed)
     sampler = add("sampler", "KSamplerSelect", sampler_name="euler")
     sigmas = add("schedule", "BasicScheduler", model=shifted, scheduler="simple", steps=8, denoise=1.0)
-    latent = add("sample", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler, sigmas=sigmas,
-                 latent_image=["condition",1])
-    if loop_cfg and recipe != T4_RECIPE:
-        add("loop_decode", "MiniMaxH3LoopDecode", samples=latent, vae=vae, audio_vae=av, pad_clips=loop_pad)
-        images = ["loop_decode", 0]
-        audio = ["loop_decode", 1]
-    else:
+    if recipe == SEVEN_PLUS_ONE_RECIPE:
+        split = add("split_sigmas", "SplitSigmas", sigmas=sigmas, step=7)
+        add("sample", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
+            sigmas=["split_sigmas", 0], latent_image=["condition", 1])
+        add("sep_av", "LTXVSeparateAVLatent", av_latent=["sample", 1])
+        up_video = add(
+            "latent_up2x",
+            "MinimaxH3LatentUpscalerNode2D",
+            latent=["sep_av", 0],
+            model_name=LATENT_UPSCALER,
+            mode="scale by multiplier",
+            **{
+                "mode.scale": 2.0,
+                "sharpness": 1,
+                "align": 32,
+                "temporal_chunking": "chunked",
+                "temporal_chunking.chunk_frames": 32,
+                "force_unload": True,
+                "device": "cuda",
+                "precision": "bf16",
+            },
+        )
+        zero_mask = add("audio_lock_mask", "SolidMask", value=0.0, width=64, height=64)
+        locked_audio = add("audio_lock", "SetLatentNoiseMask", samples=["sep_av", 1], mask=zero_mask)
+        concat_av = add("concat_av", "LTXVConcatAVLatent", video_latent=up_video, audio_latent=locked_audio)
+        latent = add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
+                     sigmas=["split_sigmas", 1], latent_image=concat_av)
         images = add("frames", "VAEDecode", vae=vae, samples=latent)
-        audio = add("sound", "VAEDecodeAudio", vae=av, samples=latent)
+        audio = add("sound", "VAEDecodeAudio", vae=av, samples=["sep_av", 1])
+    else:
+        latent = add("sample", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler, sigmas=sigmas,
+                     latent_image=["condition",1])
+        if loop_cfg and recipe != T4_RECIPE:
+            add("loop_decode", "MiniMaxH3LoopDecode", samples=latent, vae=vae, audio_vae=av, pad_clips=loop_pad)
+            images = ["loop_decode", 0]
+            audio = ["loop_decode", 1]
+        else:
+            images = add("frames", "VAEDecode", vae=vae, samples=latent)
+            audio = add("sound", "VAEDecodeAudio", vae=av, samples=latent)
     add("movie", "VHS_VideoCombine", images=images, audio=audio, frame_rate=FPS, loop_count=0,
         filename_prefix="kit_"+job_id, format="video/h264-mp4", pix_fmt="yuv420p", crf=9,
         save_metadata=False, trim_to_audio=False, pingpong=False, save_output=True)

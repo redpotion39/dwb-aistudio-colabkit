@@ -15,7 +15,18 @@ import urllib.error
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from live_recipe import RECIPE, T4_RECIPE, T4_WEIGHTS, WEIGHTS, checksum, gpu_profile, make_graph, media_paths
+from live_recipe import (
+    RECIPE,
+    SEVEN_PLUS_ONE_RECIPE,
+    SEVEN_PLUS_ONE_WEIGHTS,
+    T4_RECIPE,
+    T4_WEIGHTS,
+    WEIGHTS,
+    checksum,
+    gpu_profile,
+    make_graph,
+    media_paths,
+)
 import relay
 
 WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
@@ -165,6 +176,9 @@ def install_comfy(recipe):
         if recipe != relay.RECIPE:
             checkout(COMFY/"custom_nodes/ComfyUI-MiniMaxH3-Loop",
                      "https://github.com/pxl-pshr/ComfyUI-MiniMaxH3-Loop.git", "e18b1de3d41f5dd8f4ad5fcdc50a72264d2746e6", py_exec=py_exec)
+        if recipe == SEVEN_PLUS_ONE_RECIPE:
+            checkout(COMFY/"custom_nodes/Comfyui_Minimax_h3_latent_Upscaler",
+                     "https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler.git", "f34cadb19f10fee7e36091b690cac39b4eb40573", py_exec=py_exec)
         if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
             raise RuntimeError("ต้องมี ffmpeg และ ffprobe ใน runtime")
         return py_exec
@@ -238,7 +252,12 @@ def _wait_port_free(port: int = 8188, timeout: float = 15.0) -> None:
 
 def setup(report, recipe):
     py_exec = _ensure_comfy_python(recipe)
-    weights = {relay.RECIPE: relay.WEIGHTS, T4_RECIPE: T4_WEIGHTS, RECIPE: WEIGHTS}[recipe]
+    weights = {
+        relay.RECIPE: relay.WEIGHTS,
+        T4_RECIPE: T4_WEIGHTS,
+        RECIPE: WEIGHTS,
+        SEVEN_PLUS_ONE_RECIPE: SEVEN_PLUS_ONE_WEIGHTS,
+    }[recipe]
     with _MODEL_DOWNLOAD_LOCK:
         required = sum(size for name,_,_,size in weights if not (COMFY/"models"/name).is_file())
         if shutil.disk_usage(COMFY).free < required + 2*1024**3:
@@ -291,7 +310,7 @@ def setup(report, recipe):
                 needed = {v["class_type"] for v in make_graph(example,1,"f"*32,recipe).values()} | {"MiniMaxH3ImageToVideo"}
             if needed.difference(types):
                 raise RuntimeError("ขาด Comfy node " + ", ".join(sorted(needed.difference(types))))
-            if recipe == RECIPE:
+            if recipe in (RECIPE, SEVEN_PLUS_ONE_RECIPE):
                 spec = types["ModelAttentionBackend"]["input"]["required"]["attention"]
                 options = spec[0] if isinstance(spec[0], list) else spec[1].get("options", [])
                 if "comfy kitchen attention" not in options:
@@ -332,10 +351,10 @@ def consume(box, session, worker, render_fn=render, *, gpu='l4'):
     if (box/"claim.json").exists() or (box/"result.json").exists():
         return False
     job = json.loads((box/"request.json").read_text(encoding="utf-8"))
-    if (not re.fullmatch(r"[a-f0-9]{32}",box.name) or job["recipe"] not in (RECIPE, T4_RECIPE, relay.RECIPE)
+    if (not re.fullmatch(r"[a-f0-9]{32}",box.name) or job["recipe"] not in (RECIPE, SEVEN_PLUS_ONE_RECIPE, T4_RECIPE, relay.RECIPE)
             or (job["id"],job["session"],job["worker"]) != (box.name,session,worker)):
         raise ValueError("คำขอไม่ตรงกับเซสชัน")
-    supported = (T4_RECIPE,) if gpu == "t4" else (RECIPE, relay.RECIPE)
+    supported = (T4_RECIPE,) if gpu == "t4" else (RECIPE, SEVEN_PLUS_ONE_RECIPE, relay.RECIPE)
     if job["recipe"] not in supported:
         write_json(box/"result.json", dict(status="failed", id=box.name, error="เทคนี้ใช้ workflow คนละ GPU กับ Notebook"))
         return True

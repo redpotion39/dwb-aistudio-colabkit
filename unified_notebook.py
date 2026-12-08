@@ -108,7 +108,7 @@ def h3_health_fields() -> dict:
     ltx_ok = False
     recipes: list[str] = []
     if ok:
-        recipes = ["redcraft_redmix_8-t4-preview-v1"] if prof == "t4" else ["redcraft_redmix_8-native-v1", "relay_vsr_2x"]
+        recipes = ["redcraft_redmix_8-t4-preview-v1"] if prof == "t4" else ["redcraft_redmix_8-native-v1", "redcraft_redmix_8-7plus1-v1", "relay_vsr_2x"]
         try:
             import ltx25_recipe
             ltx_ok = True
@@ -177,12 +177,13 @@ def _worker_loop() -> None:
                 raise RuntimeError(f"H3/LTX-2.5 ต้องการ NVIDIA GPU (พบ {hw_desc})")
             recipe = job["recipe"]
             is_ltx = bool(ltx25_recipe is not None and recipe in ltx25_recipe.LTX25_RECIPES)
-            supported = (live_recipe.T4_RECIPE,) if gpu == "t4" else (live_recipe.RECIPE, relay.RECIPE)
+            supported = (live_recipe.T4_RECIPE,) if gpu == "t4" else (live_recipe.RECIPE, live_recipe.SEVEN_PLUS_ONE_RECIPE, relay.RECIPE)
             if not is_ltx and recipe not in supported:
                 raise RuntimeError("เทคนี้ใช้ workflow คนละ GPU กับ runtime ปัจจุบัน")
             label_map = {
                 relay.RECIPE: "RelayVSR 2×",
                 live_recipe.T4_RECIPE: "RedCraft H3 · T4",
+                live_recipe.SEVEN_PLUS_ONE_RECIPE: "RedCraft H3 · 7+1 1080p",
                 live_recipe.RECIPE: "RedCraft H3",
                 "ltx25-msr-fast-v1": "LTX-2.5 MSR Fast",
                 "ltx25-msr-hq-v1": "LTX-2.5 MSR HQ",

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import site
 import socket
 import subprocess
 import sys
@@ -36,18 +37,49 @@ _LTX_ISOLATED_PKGS = (
 )
 
 
+def _probe_venv(py: Path, expr: str = "import pip") -> bool:
+    if not py.is_file():
+        return False
+    try:
+        return subprocess.run([str(py), "-c", expr], capture_output=True, timeout=15).returncode == 0
+    except Exception:
+        return False
+
+
+def _bridge_system_site(venv_dir: Path) -> None:
+    try:
+        dirs = [p for p in site.getsitepackages() if Path(p).is_dir()]
+        for cand in venv_dir.glob("lib/python*/site-packages"):
+            (cand / "_system_site.pth").write_text("\n".join(dirs) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _ltx_python() -> str:
     venv_dir = WORKER_ROOT / "ltx25_venv"
     win_py = venv_dir / "Scripts" / "python.exe"
     py = win_py if win_py.is_file() else (venv_dir / "bin" / "python")
-    if py.is_file():
+    if _probe_venv(py, "import pip"):
         return str(py)
-    try:
-        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)], check=True)
-        if py.is_file():
-            return str(py)
-    except Exception:
-        pass
+    if venv_dir.exists():
+        shutil.rmtree(venv_dir, ignore_errors=True)
+    for cmd in (
+        [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+        (["uv", "venv", "--system-site-packages", "--seed", "--python", sys.executable, str(venv_dir)] if shutil.which("uv") else []),
+        [sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(venv_dir)],
+    ):
+        if not cmd:
+            continue
+        try:
+            subprocess.run(cmd, check=True)
+            py = win_py if win_py.is_file() else (venv_dir / "bin" / "python")
+            if not _probe_venv(py, "import pip"):
+                _bridge_system_site(venv_dir)
+            if _probe_venv(py, "import pip"):
+                return str(py)
+        except Exception:
+            pass
+        shutil.rmtree(venv_dir, ignore_errors=True)
     return sys.executable
 
 
@@ -129,6 +161,8 @@ def ensure_ltx25_setup(
         subprocess.run([py_exec, "-m", "pip", "install", "-q", "-r", str(tmp_req)], check=True)
         if isolated_pkgs and py_exec != sys.executable:
             subprocess.run([py_exec, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", *isolated_pkgs], check=True)
+        if not _probe_venv(Path(py_exec), "import yaml"):
+            subprocess.run([py_exec, "-m", "pip", "install", "-q", "--ignore-installed", "pyyaml"], check=True)
     finally:
         tmp_req.unlink(missing_ok=True)
 

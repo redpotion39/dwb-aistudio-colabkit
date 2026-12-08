@@ -12,6 +12,7 @@ import os
 import random
 import re
 import shutil
+import site
 import socket
 import subprocess
 import sys
@@ -239,19 +240,50 @@ def _venv_python(venv_dir: Path) -> Path:
     return win_py if win_py.is_file() else (venv_dir / "bin" / "python")
 
 
-def _qwen_python() -> str:
-    """Return an isolated --system-site-packages Python for qwen_comfy so H3/MuseTalk cannot clobber comfy-* deps."""
-    venv_dir = _worker_root() / "qwen_venv"
-    py = _venv_python(venv_dir)
-    if py.is_file():
-        return str(py)
+def _probe_venv(py: Path, expr: str = "import pip") -> bool:
+    if not py.is_file():
+        return False
     try:
-        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)], check=True)
-        py = _venv_python(venv_dir)
-        if py.is_file():
-            return str(py)
+        return subprocess.run([str(py), "-c", expr], capture_output=True, timeout=15).returncode == 0
+    except Exception:
+        return False
+
+
+def _bridge_system_site(venv_dir: Path) -> None:
+    try:
+        dirs = [p for p in site.getsitepackages() if Path(p).is_dir()]
+        for cand in venv_dir.glob("lib/python*/site-packages"):
+            (cand / "_system_site.pth").write_text("\n".join(dirs) + "\n", encoding="utf-8")
     except Exception:
         pass
+
+
+def _qwen_python() -> str:
+    """Return a verified isolated --system-site-packages Python for qwen_comfy."""
+    venv_dir = _worker_root() / "qwen_venv"
+    py = _venv_python(venv_dir)
+    if _probe_venv(py, "import pip"):
+        return str(py)
+    if venv_dir.exists():
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        (_worker_root() / ".deps_qwen_comfy.ok").unlink(missing_ok=True)
+    for cmd in (
+        [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+        (["uv", "venv", "--system-site-packages", "--seed", "--python", sys.executable, str(venv_dir)] if shutil.which("uv") else []),
+        [sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(venv_dir)],
+    ):
+        if not cmd:
+            continue
+        try:
+            subprocess.run(cmd, check=True)
+            py = _venv_python(venv_dir)
+            if not _probe_venv(py, "import pip"):
+                _bridge_system_site(venv_dir)
+            if _probe_venv(py, "import pip"):
+                return str(py)
+        except Exception:
+            pass
+        shutil.rmtree(venv_dir, ignore_errors=True)
     return sys.executable
 
 
@@ -259,7 +291,7 @@ def _ensure_qwen_deps(comfy: Path) -> str:
     py_exec = _qwen_python()
     marker = _worker_root() / ".deps_qwen_comfy.ok"
     req_path = comfy / "requirements.txt"
-    if marker.is_file() or not req_path.is_file():
+    if (marker.is_file() and _probe_venv(Path(py_exec), "import yaml, aiohttp, pip")) or not req_path.is_file():
         return py_exec
     raw_lines = [ln.strip() for ln in req_path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
     req_lines: list[str] = []
@@ -281,6 +313,8 @@ def _ensure_qwen_deps(comfy: Path) -> str:
                 [py_exec, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", *isolated_pkgs],
                 check=True,
             )
+        if not _probe_venv(Path(py_exec), "import yaml"):
+            subprocess.run([py_exec, "-m", "pip", "install", "-q", "--ignore-installed", "pyyaml"], check=True)
         marker.write_text("ok\n", encoding="utf-8")
     finally:
         tmp_req.unlink(missing_ok=True)

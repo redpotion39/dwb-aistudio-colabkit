@@ -250,6 +250,18 @@ class TestV24Features(unittest.TestCase):
                 ckpt.write_bytes(b"x")
                 # Only 1 of 4 files present -> pack must NOT falsely report ready
                 self.assertFalse(colab_dashboard_routes._pack_is_ready("h3_omni"))
+
+                # Half-created broken qwen_venv (e.g. Debian missing ensurepip) must be wiped, not reused
+                broken_py = colab_image_routes._venv_python(Path(td) / "qwen_venv")
+                broken_py.parent.mkdir(parents=True, exist_ok=True)
+                broken_py.write_bytes(b"not-a-python-binary")
+                stale_ok = Path(td) / ".deps_qwen_comfy.ok"
+                stale_ok.write_text("ok\n", encoding="utf-8")
+                with mock.patch("colab_image_routes.subprocess.run", side_effect=RuntimeError("no ensurepip")):
+                    py_out = colab_image_routes._qwen_python()
+                self.assertEqual(py_out, sys.executable)
+                self.assertFalse((Path(td) / "qwen_venv").exists())
+                self.assertFalse(stale_ok.is_file())
             finally:
                 if prev is None:
                     os.environ.pop("WORKER_ROOT", None)

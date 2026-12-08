@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import site
 import socket
 import subprocess
 import sys
@@ -54,24 +55,61 @@ def _venv_python(venv_dir: Path) -> Path:
     return win_py if win_py.is_file() else (venv_dir / "bin" / "python")
 
 
-def _ensure_comfy_python(recipe: str) -> str:
-    """Return an isolated --system-site-packages Python for H3 vs RelayVSR so pinned comfy-* pkgs never clash."""
-    venv_dir = WORKER_ROOT / ("relay_venv" if recipe == relay.RECIPE else "h3_venv")
-    py = _venv_python(venv_dir)
-    if py.is_file():
-        return str(py)
+def _venv_python(venv_dir: Path) -> Path:
+    win_py = venv_dir / "Scripts" / "python.exe"
+    return win_py if win_py.is_file() else (venv_dir / "bin" / "python")
+
+
+def _probe_venv(py: Path, expr: str = "import pip") -> bool:
+    if not py.is_file():
+        return False
     try:
-        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)], check=True)
-        py = _venv_python(venv_dir)
-        if py.is_file():
-            return str(py)
+        return subprocess.run([str(py), "-c", expr], capture_output=True, timeout=15).returncode == 0
+    except Exception:
+        return False
+
+
+def _bridge_system_site(venv_dir: Path) -> None:
+    try:
+        dirs = [p for p in site.getsitepackages() if Path(p).is_dir()]
+        for cand in venv_dir.glob("lib/python*/site-packages"):
+            (cand / "_system_site.pth").write_text("\n".join(dirs) + "\n", encoding="utf-8")
     except Exception:
         pass
+
+
+def _ensure_comfy_python(recipe: str) -> str:
+    """Return a verified isolated --system-site-packages Python for H3 vs RelayVSR."""
+    venv_dir = WORKER_ROOT / ("relay_venv" if recipe == relay.RECIPE else "h3_venv")
+    py = _venv_python(venv_dir)
+    if _probe_venv(py, "import pip"):
+        return str(py)
+    if venv_dir.exists():
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        for stale in WORKER_ROOT.glob(f".deps_*_{venv_dir.name}.ok"):
+            stale.unlink(missing_ok=True)
+    for cmd in (
+        [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+        (["uv", "venv", "--system-site-packages", "--seed", "--python", sys.executable, str(venv_dir)] if shutil.which("uv") else []),
+        [sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(venv_dir)],
+    ):
+        if not cmd:
+            continue
+        try:
+            subprocess.run(cmd, check=True)
+            py = _venv_python(venv_dir)
+            if not _probe_venv(py, "import pip"):
+                _bridge_system_site(venv_dir)
+            if _probe_venv(py, "import pip"):
+                return str(py)
+        except Exception:
+            pass
+        shutil.rmtree(venv_dir, ignore_errors=True)
     return sys.executable
 
 
 def _install_reqs_isolated(py_exec: str, req_file: Path, marker: Path) -> None:
-    if marker.is_file():
+    if marker.is_file() and _probe_venv(Path(py_exec), "import yaml, aiohttp, pip"):
         return
     raw_lines = [ln.strip() for ln in req_file.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
     filtered: list[str] = []
@@ -94,6 +132,8 @@ def _install_reqs_isolated(py_exec: str, req_file: Path, marker: Path) -> None:
                 [py_exec, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", *pinned_comfy],
                 check=True,
             )
+        if not _probe_venv(Path(py_exec), "import yaml"):
+            subprocess.run([py_exec, "-m", "pip", "install", "-q", "--ignore-installed", "pyyaml"], check=True)
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text("ok\n", encoding="utf-8")
     finally:

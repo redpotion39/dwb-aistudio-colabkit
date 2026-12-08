@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import mimetypes
 import os
 import queue
+import secrets
 import shutil
 import subprocess
 import sys
@@ -14,7 +17,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -240,9 +243,63 @@ def _collect_output_files() -> list[tuple[Path, str]]:
         if not base.is_dir():
             continue
         for f in sorted(base.rglob("*")):
-            if f.is_file() and f.suffix.lower() in (".mp4", ".png", ".jpg", ".jpeg", ".webp", ".wav", ".mp3", ".flac"):
+            if f.is_file() and f.suffix.lower() in (".mp4", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".wav", ".mp3", ".flac", ".ogg", ".m4a"):
                 found.append((f, f"{prefix}/{f.relative_to(base).as_posix()}"))
+    tmp_root = Path(tempfile.gettempdir())
+    for pat, prefix in (("bdub_tela-*", "tela"), ("bdub_rife-*", "rife"), ("bdub_lipsync-*", "lipsync")):
+        for d in tmp_root.glob(pat):
+            if not d.is_dir():
+                continue
+            for p in d.glob("*.mp4"):
+                if p.is_file() and p.stat().st_size > 10_000:
+                    found.append((p, f"{prefix}/{d.name}_{p.name}"))
     return found
+
+
+def _verify_media_token(request: Request, token: str = "") -> None:
+    expected = (os.environ.get("BDUB_API_TOKEN") or "").strip()
+    if not expected:
+        return
+    supplied = (token or "").strip()
+    if not supplied:
+        supplied = (request.headers.get("X-BDUB-Token") or "").strip()
+    if not supplied:
+        auth = (request.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+    if not supplied or not secrets.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing API token")
+
+
+def _ensure_video_thumb(src: Path) -> Path:
+    thumb_dir = Path(tempfile.gettempdir()) / "vdolab_thumbs"
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1(f"{src.resolve()}:{src.stat().st_mtime_ns}:{src.stat().st_size}".encode("utf-8")).hexdigest()[:20]
+    thumb = thumb_dir / f"{key}.jpg"
+    if thumb.is_file() and thumb.stat().st_size > 500:
+        return thumb
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", "0.5", "-i", str(src),
+            "-vf", "scale=320:-2", "-frames:v", "1", "-q:v", "4",
+            str(thumb),
+        ],
+        check=False,
+        timeout=15,
+    )
+    if not (thumb.is_file() and thumb.stat().st_size > 500):
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(src),
+                "-vf", "scale=320:-2", "-frames:v", "1", "-q:v", "4",
+                str(thumb),
+            ],
+            check=False,
+            timeout=15,
+        )
+    return thumb
 
 
 class HFTokenBody(BaseModel):
@@ -313,10 +370,67 @@ def build_dashboard_router(
                 packs_out.append({**meta, "status": st["status"], "detail": st["detail"]})
 
         worker_live = _STATUS_CB_REF() if callable(_STATUS_CB_REF) else {}
+        queue_jobs: list[dict[str, Any]] = list(worker_live.get("queue_jobs") or [])
+        seen_jids = {str(j.get("id") or "") for j in queue_jobs}
+
+        # Collect live Tela, RIFE, Image, Media, and H3 jobs so Overview Queue shows everything running
+        for mod_name, dict_attr, kind in (
+            ("colab_tela_routes", "_TELA_JOBS", "TELA"),
+            ("colab_rife_routes", "_RIFE_JOBS", "RIFE"),
+            ("colab_image_routes", "_IMAGE_JOBS", "IMAGE"),
+            ("colab_media_routes", "_MEDIA_JOBS", "AUDIO"),
+        ):
+            mod = sys.modules.get(mod_name)
+            store = getattr(mod, dict_attr, None) if mod is not None else None
+            if isinstance(store, dict):
+                for jid, rec in list(store.items()):
+                    if not isinstance(rec, dict) or str(jid) in seen_jids:
+                        continue
+                    seen_jids.add(str(jid))
+                    raw_st = str(rec.get("status") or "queued")
+                    norm_st = "done" if raw_st in ("completed", "done") else ("failed" if raw_st in ("failed", "error") else raw_st)
+                    queue_jobs.append({
+                        "id": str(jid),
+                        "kind": kind,
+                        "shot": str(rec.get("mode") or rec.get("target_fps") or rec.get("kind") or jid),
+                        "recipe": str(rec.get("checkpoint") or rec.get("stage") or kind.lower()),
+                        "status": norm_st,
+                        "detail": str(rec.get("detail") or rec.get("stage") or rec.get("error") or ""),
+                        "bytes": int(rec.get("size_bytes") or 0),
+                        "created_at": float(rec.get("created_at") or 0.0),
+                    })
+
+        h3_jobs_dir = root / "dwbkit" / "jobs"
+        if h3_jobs_dir.is_dir():
+            import json as _json
+            for st_f in sorted(h3_jobs_dir.glob("*/status.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:10]:
+                try:
+                    rec = _json.loads(st_f.read_text(encoding="utf-8"))
+                    jid = str(rec.get("id") or st_f.parent.name)
+                    if jid in seen_jids:
+                        continue
+                    seen_jids.add(jid)
+                    queue_jobs.append({
+                        "id": jid,
+                        "kind": "H3",
+                        "shot": str(rec.get("shot") or jid[:8]),
+                        "recipe": str(rec.get("recipe") or "h3"),
+                        "status": str(rec.get("status") or "queued"),
+                        "detail": str(rec.get("detail") or rec.get("error") or ""),
+                        "bytes": int(rec.get("bytes") or 0),
+                        "elapsed_sec": rec.get("proc_sec") or rec.get("elapsed_sec"),
+                        "created_at": float(rec.get("started_at") or st_f.stat().st_mtime),
+                    })
+                except Exception:
+                    pass
+
+        queue_jobs.sort(key=lambda j: float(j.get("created_at") or 0.0), reverse=True)
+        any_job_active = any(str(j.get("status") or "") in ("running", "queued", "rendering") for j in queue_jobs)
+
         h3_phase = str(worker_live.get("h3_phase") or "ready")
         ls_phase = str(worker_live.get("lipsync_phase") or "ready")
         pack_busy = any(p["status"] == "downloading" for p in packs_out)
-        worker_busy = (h3_phase not in ("ready", "idle", "")) or (ls_phase not in ("ready", "idle", "")) or pack_busy
+        worker_busy = (h3_phase not in ("ready", "idle", "")) or (ls_phase not in ("ready", "idle", "")) or pack_busy or any_job_active
 
         hf_user = _HF_USER_CACHE["user"] if tok and _HF_USER_CACHE["token"] == tok else ""
         return {
@@ -335,7 +449,7 @@ def build_dashboard_router(
             "output_files": len(outputs),
             "output_mb": round(out_bytes / (1024**2), 2),
             "outputs_list": recent_outputs,
-            "queue_jobs": list(worker_live.get("queue_jobs") or []),
+            "queue_jobs": queue_jobs[:20],
             "worker_busy": worker_busy,
             "worker_live": worker_live,
             "packs": packs_out,
@@ -416,6 +530,31 @@ def build_dashboard_router(
         for src, rel in _collect_output_files():
             if rel == path:
                 return FileResponse(str(src), filename=src.name)
+        raise HTTPException(status_code=404, detail="Output file not found")
+
+    @router.get("/v1/dashboard/outputs/preview")
+    def preview_output_file(request: Request, path: str, token: str = ""):
+        _verify_media_token(request, token)
+        for src, rel in _collect_output_files():
+            if rel == path:
+                mime, _ = mimetypes.guess_type(src.name)
+                return FileResponse(str(src), media_type=mime or "application/octet-stream")
+        raise HTTPException(status_code=404, detail="Output file not found")
+
+    @router.get("/v1/dashboard/outputs/thumb")
+    def thumb_output_file(request: Request, path: str, token: str = ""):
+        _verify_media_token(request, token)
+        for src, rel in _collect_output_files():
+            if rel == path:
+                ext = src.suffix.lower()
+                if ext in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+                    mime, _ = mimetypes.guess_type(src.name)
+                    return FileResponse(str(src), media_type=mime or "image/png")
+                if ext in {".mp4", ".mov", ".webm", ".mkv"}:
+                    thumb = _ensure_video_thumb(src)
+                    if thumb.is_file() and thumb.stat().st_size > 500:
+                        return FileResponse(str(thumb), media_type="image/jpeg")
+                raise HTTPException(status_code=404, detail="No thumbnail available")
         raise HTTPException(status_code=404, detail="Output file not found")
 
     @router.get("/v1/dashboard/outputs/zip", dependencies=[Depends(verify_token)])

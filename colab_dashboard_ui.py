@@ -115,11 +115,46 @@ DASHBOARD_HTML = r"""<!doctype html>
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
     padding: 10px 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
   }
-  .file-meta { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .file-meta { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+  .file-actions { display: flex; align-items: center; gap: 6px; }
+  .thumb-box {
+    position: relative; width: 52px; height: 52px; border-radius: 8px; overflow: hidden; flex-shrink: 0;
+    background: var(--surface2); border: 1px solid var(--border); display: grid; place-items: center; cursor: pointer;
+  }
+  .thumb-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb-play {
+    position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.32);
+    color: #fff; font-size: 16px; text-shadow: 0 1px 4px rgba(0,0,0,.8);
+  }
+  .thumb-audio { font-size: 20px; color: var(--gold); }
+  .file-title { font-weight: 600; cursor: pointer; word-break: break-all; }
+  .file-title:hover { color: var(--accent); text-decoration: underline; }
   .ext-tag {
     font-size: 11px; font-weight: 700; padding: 3px 7px; border-radius: 6px;
     background: var(--surface2); border: 1px solid var(--border); color: var(--gold); text-transform: uppercase;
   }
+  .preview-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,.78); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; z-index: 9999; padding: 20px;
+  }
+  .preview-backdrop.open { display: flex; }
+  .preview-modal {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    max-width: min(92vw, 960px); max-height: 92vh; width: auto; min-width: 320px;
+    display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 20px 60px rgba(0,0,0,.6);
+  }
+  .preview-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+  }
+  .preview-body {
+    padding: 16px; display: flex; align-items: center; justify-content: center;
+    background: var(--bg); overflow: auto; max-height: calc(92vh - 64px);
+  }
+  .preview-body img, .preview-body video {
+    max-width: 100%; max-height: 76vh; border-radius: 8px; background: #000;
+  }
+  .preview-body audio { width: min(520px, 80vw); }
   .cap-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
   .banner { border: 1px solid rgba(245,158,11,.45); background: rgba(245,158,11,.06); border-radius: 10px; padding: 11px 14px; margin-top: 16px; font-size: 13px; }
 </style>
@@ -265,6 +300,22 @@ DASHBOARD_HTML = r"""<!doctype html>
   </div>
 </div>
 
+<div class="preview-backdrop" id="preview-backdrop">
+  <div class="preview-modal" onclick="event.stopPropagation()">
+    <div class="preview-head">
+      <div style="min-width:0;">
+        <div id="preview-title" style="font-weight:700;font-size:14px;word-break:break-all;"></div>
+        <div id="preview-sub" class="muted"></div>
+      </div>
+      <div class="file-actions">
+        <button id="preview-dl" class="primary">Download</button>
+        <button id="preview-close">✕</button>
+      </div>
+    </div>
+    <div class="preview-body" id="preview-body"></div>
+  </div>
+</div>
+
 <script>
 const I18N = {
   th: {
@@ -278,7 +329,7 @@ const I18N = {
     cli_title: "คำสั่งผลิตงานด่วน (Copy & Run)",
     destroy_warn: "คำเตือน Vast.ai: กด Download Outputs ZIP ลงเครื่องก่อนเลิกใช้ แล้วกด Destroy (ไม่ใช่ Stop) เพื่อไม่ให้เสียค่าเก็บดิสก์รายชั่วโมง",
     dl: "โหลดชุดนี้", cancel: "ยกเลิก", retry: "ลองใหม่", ready: "พร้อมใช้",
-    queued: "รอคิว", downloading: "กำลังโหลด", idle: "ยังไม่โหลด", error: "ผิดพลาด", dl_file: "ดาวน์โหลด"
+    queued: "รอคิว", downloading: "กำลังโหลด", idle: "ยังไม่โหลด", error: "ผิดพลาด", dl_file: "ดาวน์โหลด", preview_file: "พรีวิว"
   },
   en: {
     tab_overview: "Overview & Queue", tab_packs: "Model Packs", tab_outputs: "Outputs", tab_engines: "Engines & CLI",
@@ -290,7 +341,7 @@ const I18N = {
     engines_title: "Worker Capabilities & Endpoints", cli_title: "Quick Production Commands",
     destroy_warn: "Vast.ai tip: Download Outputs ZIP before finishing, then Destroy (not Stop) the instance to avoid hourly disk charges.",
     dl: "Download Pack", cancel: "Cancel", retry: "Retry", ready: "Ready",
-    queued: "Queued", downloading: "Downloading", idle: "Not Loaded", error: "Error", dl_file: "Download"
+    queued: "Queued", downloading: "Downloading", idle: "Not Loaded", error: "Error", dl_file: "Download", preview_file: "Preview"
   }
 };
 
@@ -440,6 +491,95 @@ async function packAction(id, action) {
   }
 }
 
+function _mediaKind(ext) {
+  const e = String(ext || "").toLowerCase();
+  if (["png", "jpg", "jpeg", "webp", "gif"].includes(e)) return "image";
+  if (["mp4", "webm", "mov", "mkv"].includes(e)) return "video";
+  if (["wav", "mp3", "flac", "ogg", "m4a"].includes(e)) return "audio";
+  return "other";
+}
+
+function _mediaUrl(endpoint, rel) {
+  const q = new URLSearchParams({ path: rel });
+  if (apiToken) q.set("token", apiToken);
+  return `${endpoint}?${q.toString()}`;
+}
+
+function closePreviewModal() {
+  const bd = document.getElementById("preview-backdrop");
+  const body = document.getElementById("preview-body");
+  bd.classList.remove("open");
+  body.innerHTML = "";
+}
+
+function openPreviewModal(f) {
+  const bd = document.getElementById("preview-backdrop");
+  const body = document.getElementById("preview-body");
+  const titleEl = document.getElementById("preview-title");
+  const subEl = document.getElementById("preview-sub");
+  const dlBtn = document.getElementById("preview-dl");
+  const kind = _mediaKind(f.ext);
+  const url = _mediaUrl("/v1/dashboard/outputs/preview", f.rel);
+  titleEl.textContent = f.name;
+  subEl.textContent = `${f.group} · ${f.ext.toUpperCase()} · ${f.size_mb} MB`;
+  dlBtn.textContent = t("dl_file");
+  dlBtn.onclick = () => downloadAuthedFile(`/v1/dashboard/outputs/file?path=${encodeURIComponent(f.rel)}`, f.name);
+  if (kind === "image") {
+    body.innerHTML = `<img src="${url}" alt="${esc(f.name)}">`;
+  } else if (kind === "video") {
+    body.innerHTML = `<video src="${url}" controls autoplay loop playsinline></video>`;
+  } else if (kind === "audio") {
+    body.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:14px;padding:18px 8px;">
+      <div style="font-size:44px;">🎵</div>
+      <audio src="${url}" controls autoplay></audio>
+    </div>`;
+  } else {
+    body.innerHTML = `<div class="muted">Preview not supported for .${esc(f.ext)}</div>`;
+  }
+  bd.classList.add("open");
+}
+
+document.getElementById("preview-backdrop").onclick = closePreviewModal;
+document.getElementById("preview-close").onclick = closePreviewModal;
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePreviewModal(); });
+
+function buildFileRow(f) {
+  const kind = _mediaKind(f.ext);
+  const thumbUrl = _mediaUrl("/v1/dashboard/outputs/thumb", f.rel);
+  let thumbHtml = `<span class="ext-tag">${esc(f.ext)}</span>`;
+  if (kind === "image") {
+    thumbHtml = `<div class="thumb-box" title="${esc(t("preview_file"))}"><img src="${thumbUrl}" loading="lazy" alt=""></div>`;
+  } else if (kind === "video") {
+    thumbHtml = `<div class="thumb-box" title="${esc(t("preview_file"))}"><img src="${thumbUrl}" loading="lazy" alt=""><span class="thumb-play">▶</span></div>`;
+  } else if (kind === "audio") {
+    thumbHtml = `<div class="thumb-box" title="${esc(t("preview_file"))}"><span class="thumb-audio">🎵</span></div>`;
+  }
+  const row = document.createElement("div");
+  row.className = "file-row";
+  row.innerHTML = `
+    <div class="file-meta">
+      ${thumbHtml}
+      <div style="min-width:0;">
+        <div class="file-title">${esc(f.name)}</div>
+        <div class="muted">${esc(f.group)} · ${esc(f.ext.toUpperCase())} · ${esc(f.size_mb)} MB</div>
+      </div>
+    </div>
+    <div class="file-actions">
+      ${kind !== "other" ? `<button class="btn-prev-file">${esc(t("preview_file"))}</button>` : ""}
+      <button class="btn-dl-file">${esc(t("dl_file"))}</button>
+    </div>
+  `;
+  const openPrev = () => openPreviewModal(f);
+  const tb = row.querySelector(".thumb-box");
+  if (tb) tb.onclick = openPrev;
+  const ft = row.querySelector(".file-title");
+  if (ft && kind !== "other") ft.onclick = openPrev;
+  const pb = row.querySelector(".btn-prev-file");
+  if (pb) pb.onclick = openPrev;
+  row.querySelector(".btn-dl-file").onclick = () => downloadAuthedFile(`/v1/dashboard/outputs/file?path=${encodeURIComponent(f.rel)}`, f.name);
+  return row;
+}
+
 function renderQueueAndRecent(d) {
   const qEl = document.getElementById("queue-list");
   const jobs = d.queue_jobs || [];
@@ -472,22 +612,7 @@ function renderQueueAndRecent(d) {
     ovEl.innerHTML = `<div class="muted">${lang === "th" ? "ยังไม่มีไฟล์ที่เสร็จแล้ว" : "No completed files yet."}</div>`;
   } else {
     ovEl.innerHTML = "";
-    for (const f of files) {
-      const row = document.createElement("div");
-      row.className = "file-row";
-      row.innerHTML = `
-        <div class="file-meta">
-          <span class="ext-tag">${esc(f.ext)}</span>
-          <div>
-            <div style="font-weight:600;">${esc(f.name)}</div>
-            <div class="muted">${esc(f.group)} · ${esc(f.size_mb)} MB</div>
-          </div>
-        </div>
-        <button class="btn-dl-file">${esc(t("dl_file"))}</button>
-      `;
-      row.querySelector(".btn-dl-file").onclick = () => downloadAuthedFile(`/v1/dashboard/outputs/file?path=${encodeURIComponent(f.rel)}`, f.name);
-      ovEl.appendChild(row);
-    }
+    for (const f of files) ovEl.appendChild(buildFileRow(f));
   }
 }
 
@@ -495,7 +620,8 @@ function renderOutputs(files) {
   const el = document.getElementById("outputs-list");
   const filtered = files.filter(f => {
     if (outputFilter === "all") return true;
-    if (outputFilter === "img") return ["png","jpg","jpeg","webp"].includes(f.ext);
+    if (outputFilter === "img") return ["png","jpg","jpeg","webp","gif"].includes(f.ext);
+    if (outputFilter === "wav") return ["wav","mp3","flac","ogg","m4a"].includes(f.ext);
     return f.ext === outputFilter;
   });
   if (!filtered.length) {
@@ -503,44 +629,51 @@ function renderOutputs(files) {
     return;
   }
   el.innerHTML = "";
-  for (const f of filtered) {
-    const row = document.createElement("div");
-    row.className = "file-row";
-    row.innerHTML = `
-      <div class="file-meta">
-        <span class="ext-tag">${esc(f.ext)}</span>
-        <div>
-          <div style="font-weight:600;">${esc(f.name)}</div>
-          <div class="muted">${esc(f.group)} · ${esc(f.size_mb)} MB</div>
-        </div>
-      </div>
-      <button class="btn-dl-file">${esc(t("dl_file"))}</button>
-    `;
-    row.querySelector(".btn-dl-file").onclick = () => downloadAuthedFile(`/v1/dashboard/outputs/file?path=${encodeURIComponent(f.rel)}`, f.name);
-    el.appendChild(row);
-  }
+  for (const f of filtered) el.appendChild(buildFileRow(f));
 }
 
 function renderCapabilities(d) {
   const wl = d.worker_live || {};
+  const recipes = Array.isArray(wl.recipes) ? wl.recipes.join(", ") : "";
   const items = [
-    ["MiniMax H3 (544p + Loop + RelayVSR 2×)", wl.h3_supported ? `READY (${wl.h3_gpu || "gpu"})` : "UNAVAILABLE"],
-    ["LTX-2.5 + MSR V2", wl.ltx25_supported ? "READY" : "On-demand"],
-    ["Qwen Image (2K / Edit)", wl.qwen_image_supported ? (wl.qwen_image_loaded ? "LOADED" : "Ready (lazy)") : "UNAVAILABLE"],
-    ["ACE-Step 1.5 (BGM) & MMAudio (SFX)", wl.bgm_gen_supported ? "READY" : "UNAVAILABLE"],
-    ["Lip-Sync (MuseTalk / LatentSync)", wl.lipsync_supported ? (wl.lipsync_installed ? "INSTALLED" : "Ready (lazy)") : "UNAVAILABLE"],
-    ["Tela NVFP4 (:8766)", d.tela_url ? d.tela_url : "Vast RTX 5090 / Local"]
+    ["Tela INT4 (AnyFlow2 4-Step + Pika LCM + FP16 VAE)", wl.tela_supported ? `READY (${wl.tela_installed ? "installed" : "lazy"} · /v1/tela/jobs)` : "UNAVAILABLE"],
+    ["MiniMax H3 (7+1 Sol · Draft544/Longtake · Finish1088 · Loop · RelayVSR 2×)", wl.h3_supported ? `READY (${wl.h3_gpu || "gpu"} · ${recipes || "native"})` : "UNAVAILABLE"],
+    ["RIFE v4.26 Frame Interpolation (24 → 30 / 60 fps)", wl.rife_supported ? `READY (${wl.rife_installed ? "installed" : "lazy"} · /v1/jobs/rife)` : "UNAVAILABLE"],
+    ["Qwen Image (2K T2I / Multi-Ref Edit)", wl.qwen_image_supported ? `${wl.qwen_edit_loaded ? "LOADED" : "READY (lazy)"} · /v1/jobs/image` : "UNAVAILABLE"],
+    ["VoiceStudio (OmniVoice) + F5-TTS-TH", wl.voicestudio_supported ? `${wl.voicestudio_running ? "RUNNING :3900" : "READY (lazy)"} · /v1/tts` : (wl.f5_supported ? "F5-TTS READY" : "Voice Worker Only")],
+    ["Whisper ASR / BS-RoFormer Stems / Seed-VC", wl.asr_provider ? `READY (${wl.asr_provider} · /v1/asr, /v1/stems, /v1/vc)` : "Voice Worker Only"],
+    ["BGM (ACE-Step 1.5) & SFX (TangoFlux / MMAudio) & Enhance", wl.bgm_gen_supported ? "READY (/v1/jobs/bgm, /v1/jobs/sfx, /v1/enhance)" : "UNAVAILABLE"],
+    ["Lip-Sync (MuseTalk 1.5 / LatentSync 1.6 + CodeFormer)", wl.lipsync_supported ? `${wl.lipsync_installed ? "INSTALLED" : "READY (lazy)"} · /v1/lipsync` : "UNAVAILABLE"],
+    ["LTX-2.5 + MSR V2", wl.ltx25_supported ? "READY (/v1/h3/jobs)" : "On-demand"]
   ];
-  document.getElementById("cap-grid").innerHTML = items.map(([k, v]) => `
-    <div class="live-item"><div class="lbl">${esc(k)}</div><div class="val">${esc(v)}</div></div>
-  `).join("");
+  document.getElementById("cap-grid").innerHTML = items.map(([k, v]) => {
+    const ok = String(v).startsWith("READY") || String(v).startsWith("LOADED") || String(v).startsWith("RUNNING") || String(v).startsWith("INSTALLED");
+    return `<div class="live-item"><div class="lbl">${esc(k)}</div><div class="val" style="color:${ok ? "var(--ok)" : "var(--muted)"};">${esc(v)}</div></div>`;
+  }).join("");
   const baseUrl = d.vast_direct_url || d.tunnel_url || location.origin;
   document.getElementById("cli-snippets").textContent = [
-    `# 1) Maison Vance (Auto-routes Tela vs ComfyUI 544p + RelayVSR 2x)`,
-    `python run_pipeline.py --url "${baseUrl}" --token "${apiToken}" --save-tunnel --clips C9 --gen-video --upscale --assemble`,
+    `# 1) Sync Tunnel + Generate Crisp Video (Default: Tela INT4 AnyFlow2 4-Step @ 0.92MP 736x1312)`,
+    `python run_pipeline.py --url "${baseUrl}" --token "${apiToken}" --save-tunnel --clips C14 --gen-assets --gen-video`,
     ``,
-    `# 2) News Loop + VoxCPM2 Thai TTS + Subtitles + Lip-Sync`,
-    `python make_news_loop.py --style breaking_desk --ref anchor.png --audio-ref --tts-text "ข่าวด่วนวันนี้..." --subtitles --lipsync musetalk --upscale`
+    `# 2) Upscale 2x via RelayVSR (736x1312 -> 1472x2624 2.6K) + ACE-Step BGM + Assemble 1080p`,
+    `python run_pipeline.py --clips C14 --upscale --gen-bgm --assemble`,
+    ``,
+    `# 3) Alternative: RedCraft 7+1 Direct 1080p (7 steps 544p -> LBH 2D 2x -> 1 step 1088x1920 + Sol Attn)`,
+    `python run_pipeline.py --clips C14 --calls C14_G1 --gen-video --recipe redcraft_redmix_8-7plus1-v1`,
+    ``,
+    `# 4) V2V Targeted Edit (Replace outfit/prop/sign while keeping motion & audio)`,
+    `python run_pipeline.py --v2v raw/C14_G1.mp4 --v2v-prompt "Replace jacket with <Picture 1>" --v2v-refs ref.jpg`,
+    ``,
+    `# 5) News Loop + VoiceStudio/F5 Thai TTS + Subtitles + MuseTalk Lip-Sync`,
+    `python make_news_loop.py --style breaking_desk --ref anchor.png --audio-ref --tts-text "ข่าวด่วนวันนี้..." --subtitles --lipsync musetalk --upscale`,
+    ``,
+    `# 6) API Endpoints Available on This Worker (${wl.worker_role || "worker"} ${wl.worker_version || ""})`,
+    `#    Video   : POST /v1/tela/jobs | POST /v1/h3/jobs | POST /v1/jobs/rife (30/60fps)`,
+    `#    Image   : POST /v1/jobs/image (Qwen-Image 1K/2K T2I & Multi-Ref Edit)`,
+    `#    Voice   : POST /v1/tts | POST /v1/asr | POST /v1/stems | POST /v1/vc/jobs | /v1/voicestudio/*`,
+    `#    Audio   : POST /v1/jobs/bgm | POST /v1/jobs/sfx | POST /v1/foley | POST /v1/enhance`,
+    `#    LipSync : POST /v1/lipsync (musetalk / latentsync + codeformer)`,
+    `#    Control : POST /v1/dashboard/release-gpu | GET /v1/dashboard/outputs/preview | GET /health`
   ].join("\n");
 }
 

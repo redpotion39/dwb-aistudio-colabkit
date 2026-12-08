@@ -67,6 +67,9 @@ _PACK_STATE: dict[str, dict[str, Any]] = {
 _PACK_Q: queue.Queue[tuple[str, int]] = queue.Queue()
 _PACK_WORKER_STARTED = False
 _HF_USER_CACHE: dict[str, str] = {"token": "", "user": ""}
+_GPU_LOCK_REF: Any = None
+_RELEASE_GPU_REF: Any = None
+_STATUS_CB_REF: Any = None
 
 
 def _detect_gpu_vram() -> tuple[str, int, int]:
@@ -129,20 +132,23 @@ def _run_pack_download(pack_id: str) -> None:
     elif pack_id == "h3_omni":
         import live_recipe
         import live_worker
-        report("Installing ComfyUI for MiniMax H3...")
-        live_worker.install_comfy(live_recipe.RECIPE)
-        weights = live_recipe.WEIGHTS
-        for name, url, digest, size in weights:
-            dest = live_worker.COMFY / "models" / name
-            if dest.is_file() and dest.stat().st_size == size:
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            partial = dest.with_suffix(".part")
-            live_worker._download_with_resume(url, partial, size, report, dest.name)
-            if partial.stat().st_size != size or live_recipe.checksum(partial) != digest:
-                partial.unlink(missing_ok=True)
-                raise RuntimeError(f"Checksum mismatch for {dest.name}")
-            partial.replace(dest)
+        dl_lock = getattr(live_worker, "_MODEL_DOWNLOAD_LOCK", None)
+        from contextlib import nullcontext
+        with (dl_lock if dl_lock is not None else nullcontext()):
+            report("Installing ComfyUI for MiniMax H3...")
+            live_worker.install_comfy(live_recipe.RECIPE)
+            weights = live_recipe.WEIGHTS
+            for name, url, digest, size in weights:
+                dest = live_worker.COMFY / "models" / name
+                if dest.is_file() and dest.stat().st_size == size:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                partial = dest.with_suffix(".part")
+                live_worker._download_with_resume(url, partial, size, report, dest.name)
+                if partial.stat().st_size != size or live_recipe.checksum(partial) != digest:
+                    partial.unlink(missing_ok=True)
+                    raise RuntimeError(f"Checksum mismatch for {dest.name}")
+                partial.replace(dest)
     elif pack_id == "ltx25_msr":
         import ltx25_worker
         if hasattr(ltx25_worker, "ensure_ltx25_setup"):
@@ -165,6 +171,7 @@ def _run_pack_download(pack_id: str) -> None:
 
 
 def _pack_worker_loop() -> None:
+    from contextlib import nullcontext
     while True:
         pack_id, gen = _PACK_Q.get()
         try:
@@ -174,8 +181,17 @@ def _pack_worker_loop() -> None:
                     if st.get("gen") == gen:
                         st.update(status="idle", detail="Cancelled", cancel=False)
                     continue
-                st.update(status="downloading", detail="Starting download...")
-            _run_pack_download(pack_id)
+                st.update(status="downloading", detail="Waiting for GPU/download lock...")
+            lock_ctx = _GPU_LOCK_REF if _GPU_LOCK_REF is not None else nullcontext()
+            with lock_ctx:
+                with _PACK_LOCK:
+                    st = _PACK_STATE[pack_id]
+                    if st.get("cancel") or st.get("gen") != gen:
+                        if st.get("gen") == gen:
+                            st.update(status="idle", detail="Cancelled", cancel=False)
+                        continue
+                    st.update(status="downloading", detail="Starting download...")
+                _run_pack_download(pack_id)
             with _PACK_LOCK:
                 _PACK_STATE[pack_id].update(status="ready", detail="Ready", cancel=False)
         except Exception as exc:
@@ -219,7 +235,16 @@ def dashboard_health_fields() -> dict[str, Any]:
     return {"dashboard_supported": True, "dashboard_path": "/dashboard"}
 
 
-def build_dashboard_router(verify_token) -> APIRouter:
+def build_dashboard_router(
+    verify_token,
+    gpu_lock: Any = None,
+    release_gpu_cb: Any = None,
+    status_cb: Any = None,
+) -> APIRouter:
+    global _GPU_LOCK_REF, _RELEASE_GPU_REF, _STATUS_CB_REF
+    _GPU_LOCK_REF = gpu_lock
+    _RELEASE_GPU_REF = release_gpu_cb
+    _STATUS_CB_REF = status_cb
     router = APIRouter()
 
     @router.get("/", response_class=HTMLResponse)
@@ -240,11 +265,24 @@ def build_dashboard_router(verify_token) -> APIRouter:
         wport = os.environ.get("WORKER_PORT", "8765")
         vport = (os.environ.get(f"VAST_TCP_PORT_{wport}") or os.environ.get("VAST_TCP_PORT_8765") or "").strip()
         cport = (os.environ.get("VAST_TCP_PORT_8188") or "").strip()
+        tport = (os.environ.get("VAST_TCP_PORT_8766") or "").strip()
         vast_direct = f"http://{ip}:{vport}" if (ip and vport) else ""
         comfy_url = f"http://{ip}:{cport}" if (ip and cport) else ""
+        tela_url = f"http://{ip}:{tport}" if (ip and tport) else ""
 
         outputs = _collect_output_files()
         out_bytes = sum(p.stat().st_size for p, _ in outputs)
+        recent_outputs = []
+        for p, rel in sorted(outputs, key=lambda item: item[0].stat().st_mtime, reverse=True)[:40]:
+            st_f = p.stat()
+            recent_outputs.append({
+                "name": p.name,
+                "rel": rel,
+                "group": rel.split("/", 1)[0],
+                "ext": p.suffix.lower().lstrip("."),
+                "size_mb": round(st_f.st_size / (1024**2), 2),
+                "mtime": int(st_f.st_mtime),
+            })
 
         packs_out = []
         with _PACK_LOCK:
@@ -255,6 +293,12 @@ def build_dashboard_router(verify_token) -> APIRouter:
                     st["status"] = "ready"
                     st["detail"] = "Installed"
                 packs_out.append({**meta, "status": st["status"], "detail": st["detail"]})
+
+        worker_live = _STATUS_CB_REF() if callable(_STATUS_CB_REF) else {}
+        h3_phase = str(worker_live.get("h3_phase") or "ready")
+        ls_phase = str(worker_live.get("lipsync_phase") or "ready")
+        pack_busy = any(p["status"] == "downloading" for p in packs_out)
+        worker_busy = (h3_phase not in ("ready", "idle", "")) or (ls_phase not in ("ready", "idle", "")) or pack_busy
 
         hf_user = _HF_USER_CACHE["user"] if tok and _HF_USER_CACHE["token"] == tok else ""
         return {
@@ -269,8 +313,13 @@ def build_dashboard_router(verify_token) -> APIRouter:
             "tunnel_url": tunnel_url,
             "vast_direct_url": vast_direct,
             "comfy_url": comfy_url,
+            "tela_url": tela_url,
             "output_files": len(outputs),
             "output_mb": round(out_bytes / (1024**2), 2),
+            "outputs_list": recent_outputs,
+            "queue_jobs": list(worker_live.get("queue_jobs") or []),
+            "worker_busy": worker_busy,
+            "worker_live": worker_live,
             "packs": packs_out,
         }
 
@@ -329,6 +378,27 @@ def build_dashboard_router(verify_token) -> APIRouter:
             if _PACK_STATE[pack_id]["status"] == "queued":
                 _PACK_STATE[pack_id].update(status="idle", detail="Cancelled")
         return {"id": pack_id, "status": "cancelled"}
+
+    @router.post("/v1/dashboard/release-gpu", dependencies=[Depends(verify_token)])
+    def release_gpu_vram():
+        if _GPU_LOCK_REF is not None and hasattr(_GPU_LOCK_REF, "acquire"):
+            if not _GPU_LOCK_REF.acquire(blocking=False):
+                raise HTTPException(status_code=409, detail="GPU is currently busy with an active job")
+            try:
+                if callable(_RELEASE_GPU_REF):
+                    _RELEASE_GPU_REF("dashboard")
+            finally:
+                _GPU_LOCK_REF.release()
+        elif callable(_RELEASE_GPU_REF):
+            _RELEASE_GPU_REF("dashboard")
+        return {"ok": True, "message": "Released idle GPU models"}
+
+    @router.get("/v1/dashboard/outputs/file", dependencies=[Depends(verify_token)])
+    def download_output_file(path: str):
+        for src, rel in _collect_output_files():
+            if rel == path:
+                return FileResponse(str(src), filename=src.name)
+        raise HTTPException(status_code=404, detail="Output file not found")
 
     @router.get("/v1/dashboard/outputs/zip", dependencies=[Depends(verify_token)])
     def download_outputs_zip():

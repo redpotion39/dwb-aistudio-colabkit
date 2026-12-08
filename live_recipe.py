@@ -11,6 +11,7 @@ FPS = 24
 ASPECTS = {"16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1)}
 ASSET_PATH = re.compile(r"assets/[a-f0-9]{64}\.png")
 AUDIO_PATH = re.compile(r"audio/[a-f0-9]{64}\.(?:wav|mp3|flac)")
+VIDEO_PATH = re.compile(r"video/[a-f0-9]{64}\.mp4")
 CORE = "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/e5eb578a89295337b8ff433a035929ce0279e0b6/"
 CHECKPOINT = "redcraftMinimaxH3REDMIX_h3A2AREDMinimax.safetensors"
 ENCODER = "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors"
@@ -62,17 +63,24 @@ def checksum(path):
 
 def media_paths(raw):
     refs = raw.get("references") or []
+    video_refs = raw.get("video_refs") or []
     if not isinstance(refs, list) or [r["picture"] for r in refs] != list(range(1, len(refs)+1)):
         raise ValueError("Invalid reference order")
-    if not refs and not raw.get("first_frame"):
-        raise ValueError("I2V mode requires first_frame when references is empty")
+    if not isinstance(video_refs, list) or len(video_refs) > 2:
+        raise ValueError("Invalid video_refs (max 2)")
+    if not refs and not video_refs and not raw.get("first_frame"):
+        raise ValueError("I2V mode requires first_frame when references and video_refs are empty")
     paths = [r["image"] for r in refs]
     if raw.get("first_frame"):
         paths.append(raw["first_frame"])
     if raw.get("last_frame"):
         paths.append(raw["last_frame"])
-    if not paths or not all(isinstance(p, str) and ASSET_PATH.fullmatch(p) for p in paths):
+    if paths and not all(isinstance(p, str) and ASSET_PATH.fullmatch(p) for p in paths):
         raise ValueError("Invalid shot image")
+    for vp in video_refs:
+        if not isinstance(vp, str) or not VIDEO_PATH.fullmatch(vp):
+            raise ValueError(f"Invalid video reference: {vp}")
+        paths.append(vp)
     audio_refs = raw.get("audio_refs") or []
     if not isinstance(audio_refs, list) or len(audio_refs) > 2:
         raise ValueError("Invalid audio_refs (max 2)")
@@ -80,6 +88,8 @@ def media_paths(raw):
         if not isinstance(ap, str) or not AUDIO_PATH.fullmatch(ap):
             raise ValueError(f"Invalid audio reference: {ap}")
         paths.append(ap)
+    if not paths:
+        raise ValueError("No media inputs supplied")
     return list(dict.fromkeys(paths))
 
 
@@ -90,7 +100,11 @@ def geometry(raw, recipe=RECIPE):
         raise ValueError("Expected 4–15 seconds")
     if recipe == T4_RECIPE and seconds > T4_MAX_SECONDS:
         raise ValueError(f"โหมดพรีวิว T4 รองรับช็อต 4–{T4_MAX_SECONDS} วินาที")
-    megapixels = .08 if recipe == T4_RECIPE else .9
+    if recipe == T4_RECIPE:
+        megapixels = .08
+    else:
+        req_mp = raw.get("megapixels")
+        megapixels = max(0.15, min(1.2, float(req_mp))) if (req_mp is not None and float(req_mp) > 0) else .9
     scale = math.sqrt(megapixels * 1024**2 / (w*h))
     frames = seconds*FPS
     return round(w*scale/32)*32, round(h*scale/32)*32, frames+(5-frames)%17
@@ -115,6 +129,15 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
     shifted = add("shift", "MiniMaxH3SigmaShift", model=model, shift_video=12.0, shift_audio=3.0)
     if recipe == T4_RECIPE:
         shifted = add("low_vram_attention", "MiniMaxLowVRAMAttention", model=shifted, head_chunks=4)
+    loop_cfg = raw.get("loop")
+    loop_pad = 1
+    if loop_cfg and recipe != T4_RECIPE:
+        lc = loop_cfg if isinstance(loop_cfg, dict) else {}
+        loop_pad = max(1, min(8, int(lc.get("pad_clips", 1))))
+        loop_views = max(1, min(2, int(lc.get("views", 1))))
+        loop_rotate = bool(lc.get("rotate", loop_views == 1))
+        shifted = add("loop_patch", "MiniMaxH3Loop", model=shifted,
+                      pad_clips=loop_pad, views=loop_views, rotate=loop_rotate)
     clip = add("encoder", "CLIPLoader", clip_name=T4_ENCODER if recipe == T4_RECIPE else ENCODER,
                type="minimax", device="default")
     vae = add("video_vae", "VAELoader", vae_name=VIDEO_VAE)
@@ -126,10 +149,15 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         opening = add("opening", "LoadImage", image=Path(first).name)
     if last:
         closing = add("closing", "LoadImage", image=Path(last).name)
-    if raw.get("references"):
+    if raw.get("references") or raw.get("video_refs"):
         inputs.update(audio_vae=av, ref_image_size="match")
-        for i,r in enumerate(raw["references"]):
+        for i,r in enumerate(raw.get("references") or []):
             inputs[f"ref_images.ref_image_{i}"] = add(f"picture{i+1}", "LoadImage", image=Path(r["image"]).name)
+        for i, vp in enumerate((raw.get("video_refs") or [])[:2]):
+            v_node = add(f"video{i+1}", "LoadVideo", file=Path(vp).name)
+            add(f"video_comp{i+1}", "GetVideoComponents", video=v_node)
+            inputs[f"ref_videos.ref_video_{i}"] = [f"video_comp{i+1}", 0]
+            inputs[f"ref_video_audios.ref_video_audio_{i}"] = [f"video_comp{i+1}", 1]
         for i, ap in enumerate((raw.get("audio_refs") or [])[:2]):
             inputs[f"ref_audios.ref_audio_{i}"] = add(f"audio{i+1}", "LoadAudio", audio=Path(ap).name)
         positive = add("condition", "MiniMaxH3ReferenceToVideo", **inputs)
@@ -150,8 +178,13 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
     sigmas = add("schedule", "BasicScheduler", model=shifted, scheduler="simple", steps=8, denoise=1.0)
     latent = add("sample", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler, sigmas=sigmas,
                  latent_image=["condition",1])
-    images = add("frames", "VAEDecode", vae=vae, samples=latent)
-    audio = add("sound", "VAEDecodeAudio", vae=av, samples=latent)
+    if loop_cfg and recipe != T4_RECIPE:
+        loop_dec = add("loop_decode", "MiniMaxH3LoopDecode", samples=latent, vae=vae, audio_vae=av, pad_clips=loop_pad)
+        images = loop_dec
+        audio = ["loop_decode", 1]
+    else:
+        images = add("frames", "VAEDecode", vae=vae, samples=latent)
+        audio = add("sound", "VAEDecodeAudio", vae=av, samples=latent)
     add("movie", "VHS_VideoCombine", images=images, audio=audio, frame_rate=FPS, loop_count=0,
         filename_prefix="kit_"+job_id, format="video/h264-mp4", pix_fmt="yuv420p", crf=9,
         save_metadata=False, trim_to_audio=False, pingpong=False, save_output=True)

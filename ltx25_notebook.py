@@ -21,30 +21,45 @@ import sys
 from pathlib import Path
 
 !nvidia-smi || echo "No GPU detected"
-!command -v ffmpeg >/dev/null 2>&1 || apt-get -qq update >/dev/null 2>&1 || true
-!apt-get -qq install -y ffmpeg >/dev/null 2>&1 || true
+!if ! command -v ffmpeg >/dev/null 2>&1; then apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y ffmpeg >/dev/null 2>&1 || true; fi
 !python3 -c 'import subprocess,sys,torch; g=subprocess.run(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],capture_output=True,text=True).stdout.upper(); arch=getattr(torch.cuda,"get_arch_list",lambda:[])(); need=("5090" in g or "5080" in g or "B200" in g) and "sm_120" not in arch; print("[Blackwell RTX 5090] Upgrading PyTorch to cu128..." if need else f"[PyTorch] {torch.__version__} OK"); sys.exit(42 if need else 0)' || pip install -q --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
 !pip install -q --prefer-binary fastapi uvicorn pydantic huggingface_hub hf_transfer gguf sentencepiece protobuf av pyngrok
-!curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-!chmod +x /usr/local/bin/cloudflared
+!if [ ! -x /usr/local/bin/cloudflared ]; then curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared; fi
+
+WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
+WORKER_ROOT.mkdir(parents=True, exist_ok=True)
 
 def _resolve_hf_token():
-    tok = (HF_TOKEN or os.environ.get("HF_TOKEN") or "").strip()
+    tok = (HF_TOKEN or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     if tok:
         return tok
     try:
         from google.colab import userdata
-        return (userdata.get("HF_TOKEN") or "").strip()
+        tok = (userdata.get("HF_TOKEN") or "").strip()
+        if tok:
+            return tok
     except Exception:
-        return ""
+        pass
+    if (WORKER_ROOT / ".hf_token").is_file():
+        try:
+            return (WORKER_ROOT / ".hf_token").read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+    return ""
 
 hf_tok = _resolve_hf_token()
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
 if hf_tok:
     os.environ["HF_TOKEN"] = hf_tok
+    os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_tok
+    try:
+        (WORKER_ROOT / ".hf_token").write_text(hf_tok + "\n", encoding="utf-8")
+        os.chmod(WORKER_ROOT / ".hf_token", 0o600)
+    except Exception:
+        pass
 
-WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
-WORKER_ROOT.mkdir(parents=True, exist_ok=True)
 COMFY = WORKER_ROOT / "ltx25_comfy"
 if not (COMFY / ".git").is_dir():
     subprocess.run(["git", "clone", "--depth", "1", "https://github.com/Comfy-Org/ComfyUI.git", str(COMFY)], check=True)
@@ -59,7 +74,7 @@ req_lines = [
 ]
 filtered_req = Path("/tmp/comfy_colab_reqs.txt")
 filtered_req.write_text("\n".join(req_lines) + "\n", encoding="utf-8")
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(filtered_req)], check=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--prefer-binary", "-r", str(filtered_req)], check=True)
 
 custom_repos = [
     ("ComfyUI-VideoHelperSuite", "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git"),
@@ -72,7 +87,7 @@ for name, url in custom_repos:
         subprocess.run(["git", "clone", "--depth", "1", url, str(dest)], check=True)
     req = dest / "requirements.txt"
     if req.is_file():
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(req)], check=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--prefer-binary", "-r", str(req)], check=True)
 
 try:
     gpu_name = subprocess.check_output(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True).splitlines()[0].strip()
@@ -186,7 +201,7 @@ def _build_tunnel_cell() -> str:
     code = code.replace("bdub_colab_server:app", "ltx25_colab_server:app")
     code = code.replace("PYTHONPATH=f\"{WORKER_ROOT}:{WORKER_ROOT / 'dwbkit'}\"", "PYTHONPATH=str(WORKER_ROOT)")
     code = code.replace(
-        'Unified vdoLab + H3 + LTX-2.5 + Qwen Image Worker [v2.4.0] READY!',
+        'Unified vdoLab + H3 + LTX-2.5 + Qwen Image Worker [v2.5.0] READY!',
         'LTX-2.5 Character-Lock Drama Worker READY! Paste Tunnel URL + API_TOKEN into vdoLab / run_pipeline.py / benchmark_ltx25.py:',
     )
     return code

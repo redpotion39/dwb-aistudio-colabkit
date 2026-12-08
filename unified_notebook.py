@@ -765,7 +765,47 @@ if build_lipsync_router is not None:
 if build_media_router is not None:
     app.include_router(build_media_router(verify_token, _release_gpu_models, _GPU_LOCK))
 if build_dashboard_router is not None:
-    app.include_router(build_dashboard_router(verify_token))
+    def _collect_queue_jobs() -> list[dict]:
+        items: list[dict] = []
+        now = time.time()
+        try:
+            for d in JOBS_DIR.iterdir():
+                if not d.is_dir() or not HEX32.fullmatch(d.name):
+                    continue
+                st_p = d / "status.json"
+                if not st_p.is_file():
+                    continue
+                st = json.loads(st_p.read_text(encoding="utf-8"))
+                req_p = d / "request.json"
+                req = json.loads(req_p.read_text(encoding="utf-8")) if req_p.is_file() else {}
+                started = st.get("started_at")
+                elapsed = st.get("elapsed_sec") or st.get("process_seconds") or (round(now - float(started), 1) if started and st.get("status") in ("running", "rendering") else None)
+                items.append({
+                    "id": d.name,
+                    "kind": "H3",
+                    "shot": str(req.get("shot") or d.name[:8]),
+                    "recipe": str(req.get("recipe") or ""),
+                    "status": str(st.get("status") or "unknown"),
+                    "detail": str(st.get("detail") or st.get("error") or ""),
+                    "elapsed_sec": elapsed,
+                    "bytes": int(st.get("bytes") or 0),
+                    "mtime": float(st_p.stat().st_mtime),
+                })
+        except Exception:
+            pass
+        order = {"running": 0, "rendering": 0, "queued": 1, "done": 2, "failed": 3}
+        items.sort(key=lambda x: (order.get(x["status"], 4), -x["mtime"]))
+        return items[:25]
+
+    def _dash_live_status() -> dict:
+        return {
+            **h3_health_fields(),
+            **lipsync_health_fields(),
+            **image_health_fields(),
+            **media_health_fields(),
+            "queue_jobs": _collect_queue_jobs(),
+        }
+    app.include_router(build_dashboard_router(verify_token, gpu_lock=_GPU_LOCK, release_gpu_cb=_release_gpu_models, status_cb=_dash_live_status))
 
 
 @app.get("/health")
@@ -774,7 +814,7 @@ def health():
     roformer_ok = importlib.util.find_spec("audio_separator") is not None
     whisperx_ok = importlib.util.find_spec("whisperx") is not None
     return {
-        "status": "ok", "worker_version": "v2.4.0", "tts_provider": "voxcpm2", "asr_provider": "faster_whisper",
+        "status": "ok", "worker_version": "v2.5.0", "tts_provider": "voxcpm2", "asr_provider": "faster_whisper",
         "indextts2_supported": True, "voxcpm2_supported": True, "stems_supported": True,
         "roformer_supported": roformer_ok, "whisperx_supported": whisperx_ok,
         "device": dev, "gpu": hw, "auth_required": bool(API_TOKEN),
@@ -867,6 +907,7 @@ def stems_endpoint(body: StemsBody):
 
 TUNNEL_LAUNCHER_CODE = r'''#@title 🚀 Start Unified Worker + Tunnel (Cloudflare / Vast.ai)
 TUNNEL_PROVIDER = "cloudflare" #@param ["cloudflare", "auto", "direct", "ngrok", "pinggy", "localhost.run"]
+HF_TOKEN = "" #@param {type:"string"}
 CF_TUNNEL_TOKEN = "" #@param {type:"string"}
 CF_TUNNEL_URL = "" #@param {type:"string"}
 NGROK_AUTHTOKEN = "" #@param {type:"string"}
@@ -885,6 +926,34 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+
+os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+
+_hf_root = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
+_hf_root.mkdir(parents=True, exist_ok=True)
+_hf_tok = (HF_TOKEN or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+if not _hf_tok:
+    try:
+        from google.colab import userdata
+        _hf_tok = (userdata.get("HF_TOKEN") or "").strip()
+    except Exception:
+        pass
+if not _hf_tok and (_hf_root / ".hf_token").is_file():
+    try:
+        _hf_tok = (_hf_root / ".hf_token").read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+if _hf_tok:
+    os.environ["HF_TOKEN"] = _hf_tok
+    os.environ["HUGGING_FACE_HUB_TOKEN"] = _hf_tok
+    try:
+        (_hf_root / ".hf_token").write_text(_hf_tok + "\n", encoding="utf-8")
+        os.chmod(_hf_root / ".hf_token", 0o600)
+    except Exception:
+        pass
+    print("[HF] HF_TOKEN configured (authenticated high-speed downloads enabled).", flush=True)
 
 if PRELOAD_VOXCPM2:
     try:
@@ -1381,7 +1450,7 @@ except Exception:
     pass
 vast_direct_url = _resolve_vast_direct_url()
 print("=" * 64)
-print("Unified vdoLab + H3 + LTX-2.5 + Qwen Image Worker [v2.4.0] READY!")
+print("Unified vdoLab + H3 + LTX-2.5 + Qwen Image Worker [v2.5.0] READY!")
 print(f"Tunnel URL : {public_url}")
 print(f"Dashboard  : {public_url}/dashboard?token={token}")
 if vast_direct_url and vast_direct_url != public_url:
@@ -1454,22 +1523,24 @@ def build_unified_notebook(
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    "# [v2.3.3] Unified Colab Worker: VoxCPM2 + ACE-Step 1.5 (Thai Songs/Chanting) + MMAudio/TangoFlux SFX + Lip-Sync + H3\n\n",
-                    "รันเซสชันเดียวเชื่อมได้ทั้ง **BStudio Hub (8787)**, **bdub Studio (4198)**, **H3 Video Board (4197)** และ **MCP `vproject-audio`** ผ่าน **Cloudflare Tunnel (`trycloudflare.com`)** + `API_TOKEN`\n",
+                    "# [v2.5.0] Unified Colab Worker: VoxCPM2 + ACE-Step 1.5 (Thai Songs/Chanting) + MMAudio/TangoFlux SFX + Lip-Sync + H3 (544p/Loop/RelayVSR)\n\n",
+                    "รันเซสชันเดียวเชื่อมได้ทั้ง **BStudio Hub (8787)**, **bdub Studio (4198)**, **H3 Video Board (4197)**, **vdoLab** และ **MCP `vproject-audio`** ผ่าน **Cloudflare Tunnel (`trycloudflare.com`)** + `API_TOKEN`\n",
                     "- **T4 GPU (15 GB):** รัน `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning), `ACE-Step 1.5` (เพลงร้องไทย/บทสวดมนต์+Ref-Audio), `MMAudio`/`TangoFlux` (Text-to-SFX & Foley), `MuseTalk v1.5`, `BS-RoFormer`, `WhisperX`\n",
-                    "- **L4 GPU (24 GB แนะนำ):** รันครบทุกอย่างรวม `LatentSync v1.6`, `CodeFormer`, `Resemble Enhance` และ `H3` + `RelayVSR 2×`\n",
-                    "- (โมเดลเสริมอย่าง ACE-Step 1.5, MMAudio, TangoFlux, MuseTalk v1.5, IndexTTS-2 และ ComfyUI H3 จะติดตั้งอัตโนมัติเฉพาะเมื่อมีการเรียกใช้งานครั้งแรก)",
+                    "- **L4 / A100 / H100 / RTX 5090:** รันครบทุกอย่างรวม `LatentSync v1.6`, `CodeFormer`, `Resemble Enhance` และ `H3` (`544p` + `MiniMaxH3Loop` + `RelayVSR 2×`)\n",
+                    "- เปิด `HF_HUB_ENABLE_HF_TRANSFER=1` และ `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` อัตโนมัติเพื่อโหลดโมเดลไวและลด VRAM fragmentation",
                 ],
             },
             cell(
+                'import os\n'
+                'os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"\n'
+                'os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"\n'
+                'os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"\n'
                 '!nvidia-smi || echo "No GPU detected - running in CPU test mode (bdub only)"\n'
-                '!command -v ffmpeg >/dev/null 2>&1 || apt-get -qq update >/dev/null 2>&1 || true\n'
-                "!apt-get -qq install -y ffmpeg sox libsox-fmt-all >/dev/null 2>&1 || true\n"
+                '!if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v sox >/dev/null 2>&1; then apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y ffmpeg sox libsox-fmt-all >/dev/null 2>&1 || true; fi\n'
                 '!python3 -c \'import subprocess,sys,torch; g=subprocess.run(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],capture_output=True,text=True).stdout.upper(); arch=getattr(torch.cuda,"get_arch_list",lambda:[])(); need=("5090" in g or "5080" in g or "B200" in g) and "sm_120" not in arch; print("[Blackwell] Upgrading PyTorch to cu128..." if need else f"[PyTorch] {torch.__version__} OK"); sys.exit(42 if need else 0)\' || pip install -q --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128\n'
                 '!pip install -q --prefer-binary "transformers>=4.51.0,<4.58.0" "diffusers>=0.30.2,<0.37.0" "huggingface-hub>=0.34.0,<1.0" hf_transfer gguf sentencepiece protobuf av voxcpm audio-separator faster-whisper soundfile fastapi uvicorn pyngrok pythainlp nvidia-cublas-cu12 nvidia-cudnn-cu12\n'
                 "!pip install -q --prefer-binary onnxruntime-gpu || pip install -q --prefer-binary onnxruntime\n"
-                "!curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64\n"
-                "!chmod +x /usr/local/bin/cloudflared\n"
+                "!if [ ! -x /usr/local/bin/cloudflared ]; then curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared; fi\n"
                 "!ffmpeg -version | head -n 2\n"
             ),
             cell("".join(setup_parts)),
@@ -1517,21 +1588,23 @@ def build_dub_only_notebook(
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    "# [v2.3.3] bdub T4 Audio-All-in-One Colab Worker: VoxCPM2 + ACE-Step 1.5 + MMAudio/TangoFlux SFX + faster-whisper\n\n",
+                    "# [v2.5.0] bdub T4 Audio-All-in-One Colab Worker: VoxCPM2 + ACE-Step 1.5 + MMAudio/TangoFlux SFX + faster-whisper\n\n",
                     "โหมดเบาเปิดไวบน **T4 GPU ฟรี** สำหรับงาน **เสียงครบวงจร** (ไม่ลง H3 / MuseTalk / LatentSync)\n",
-                    "- **พร้อมใช้ทันที:** `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning) + `faster-whisper`\n",
+                    "- **พร้อมใช้ทันที:** `VoxCPM2` (48kHz ไทย+30 ภาษา + Voice Design/Cloning) + `faster-whisper` + `hf_transfer` โหลดไว\n",
                     "- **Lazy-Load เมื่อเรียกใช้ (ไม่กินเวลาบูต/VRAM ก่อนเรียก):** `ACE-Step 1.5` (เพลงร้องไทย/สวดมนต์+Ref-Audio), `MMAudio`/`TangoFlux` (Text-to-SFX & Foley), `Resemble Enhance`\n",
                     "- ใช้ **Cloudflare Tunnel (`trycloudflare.com`, ฟรีไม่ต้องใส่ token)** เป็นค่าเริ่มต้น หรือตั้ง **`CF_TUNNEL_TOKEN` + `CF_TUNNEL_URL`** / **`NGROK_AUTHTOKEN`** ใน Colab Secrets หรือฟอร์มเซลล์สุดท้าย",
                 ],
             },
             cell(
+                'import os\n'
+                'os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"\n'
+                'os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"\n'
+                'os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"\n'
                 '!nvidia-smi || echo "No GPU detected - running in CPU test mode"\n'
-                '!command -v ffmpeg >/dev/null 2>&1 || apt-get -qq update >/dev/null 2>&1 || true\n'
-                "!apt-get -qq install -y ffmpeg >/dev/null 2>&1 || true\n"
+                '!if ! command -v ffmpeg >/dev/null 2>&1; then apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y ffmpeg >/dev/null 2>&1 || true; fi\n'
                 '!python3 -c \'import subprocess,sys,torch; g=subprocess.run(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],capture_output=True,text=True).stdout.upper(); arch=getattr(torch.cuda,"get_arch_list",lambda:[])(); need=("5090" in g or "5080" in g or "B200" in g) and "sm_120" not in arch; print("[Blackwell] Upgrading PyTorch to cu128..." if need else f"[PyTorch] {torch.__version__} OK"); sys.exit(42 if need else 0)\' || pip install -q --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128\n'
-                '!pip install -q --prefer-binary "transformers>=4.51.0,<4.58.0" voxcpm faster-whisper soundfile fastapi uvicorn pyngrok pythainlp huggingface_hub\n'
-                "!curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64\n"
-                "!chmod +x /usr/local/bin/cloudflared\n"
+                '!pip install -q --prefer-binary "transformers>=4.51.0,<4.58.0" voxcpm faster-whisper soundfile fastapi uvicorn pyngrok pythainlp huggingface_hub hf_transfer\n'
+                "!if [ ! -x /usr/local/bin/cloudflared ]; then curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared; fi\n"
                 "!ffmpeg -version | head -n 2\n"
             ),
             cell("".join(setup_parts)),

@@ -18,6 +18,7 @@ import relay
 WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
 COMFY = WORKER_ROOT / "dwbkit" / "ComfyUI"
 API = "http://127.0.0.1:8188"
+_MODEL_DOWNLOAD_LOCK = threading.Lock()
 
 
 def write_json(path, value):
@@ -46,17 +47,21 @@ def checkout(path, url, commit):
 
 
 def install_comfy(recipe):
-    # Keep the tested H3 runtime while Relay uses a revision with native VSR nodes.
-    commit = ("b27006af3d753e4a94cd703d9a2432b68a7e6865" if recipe == relay.RECIPE
-              else "6b747c0428c343e1417219641db93a4fb7cb69ae")
-    checkout(COMFY, "https://github.com/Comfy-Org/ComfyUI.git", commit)
-    checkout(COMFY/"custom_nodes/ComfyUI-VideoHelperSuite",
-             "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git","4ee72c065db22c9d96c2427954dc69e7b908444b")
-    if recipe == T4_RECIPE:
-        checkout(COMFY/"custom_nodes/ComfyUI-KJNodes",
-                 "https://github.com/kijai/ComfyUI-KJNodes.git", "60cd6bc1870db94c6eeb05fbe455147a8e91c4e9")
-    if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
-        raise RuntimeError("ต้องมี ffmpeg และ ffprobe ใน runtime")
+    with _MODEL_DOWNLOAD_LOCK:
+        # Keep the tested H3 runtime while Relay uses a revision with native VSR nodes.
+        commit = ("b27006af3d753e4a94cd703d9a2432b68a7e6865" if recipe == relay.RECIPE
+                  else "6b747c0428c343e1417219641db93a4fb7cb69ae")
+        checkout(COMFY, "https://github.com/Comfy-Org/ComfyUI.git", commit)
+        checkout(COMFY/"custom_nodes/ComfyUI-VideoHelperSuite",
+                 "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git","4ee72c065db22c9d96c2427954dc69e7b908444b")
+        if recipe == T4_RECIPE:
+            checkout(COMFY/"custom_nodes/ComfyUI-KJNodes",
+                     "https://github.com/kijai/ComfyUI-KJNodes.git", "60cd6bc1870db94c6eeb05fbe455147a8e91c4e9")
+        if recipe != relay.RECIPE:
+            checkout(COMFY/"custom_nodes/ComfyUI-MiniMaxH3-Loop",
+                     "https://github.com/pxl-pshr/ComfyUI-MiniMaxH3-Loop.git", "e18b1de3d41f5dd8f4ad5fcdc50a72264d2746e6")
+        if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
+            raise RuntimeError("ต้องมี ffmpeg และ ffprobe ใน runtime")
 
 
 def _hf_token():
@@ -73,18 +78,30 @@ def _download_with_resume(url, partial, expected_size, report, label):
     """Resumable HTTP downloader with HF_TOKEN auth header and progress reporting."""
     tok = _hf_token()
     existing = partial.stat().st_size if partial.is_file() else 0
+    if existing == expected_size and expected_size > 0:
+        return
     if existing > expected_size:
         partial.unlink(missing_ok=True)
         existing = 0
 
-    headers = {"User-Agent": "vdolab-worker/2.4"}
+    headers = {"User-Agent": "vdolab-worker/2.5"}
     if tok and "huggingface.co" in url:
         headers["Authorization"] = f"Bearer {tok}"
     if existing > 0:
         headers["Range"] = f"bytes={existing}-"
 
     req = Request(url, headers=headers)
-    with urlopen(req, timeout=180) as response:
+    try:
+        resp_ctx = urlopen(req, timeout=180)
+    except Exception as exc:
+        if getattr(exc, "code", None) == 416:
+            partial.unlink(missing_ok=True)
+            headers.pop("Range", None)
+            existing = 0
+            resp_ctx = urlopen(Request(url, headers=headers), timeout=180)
+        else:
+            raise
+    with resp_ctx as response:
         status = getattr(response, "status", 200)
         mode = "ab" if (existing > 0 and status == 206) else "wb"
         downloaded = existing if mode == "ab" else 0
@@ -105,24 +122,25 @@ def _download_with_resume(url, partial, expected_size, report, label):
 
 def setup(report, recipe):
     weights = {relay.RECIPE: relay.WEIGHTS, T4_RECIPE: T4_WEIGHTS, RECIPE: WEIGHTS}[recipe]
-    required = sum(size for name,_,_,size in weights if not (COMFY/"models"/name).is_file())
-    if shutil.disk_usage(COMFY).free < required + 2*1024**3:
-        raise RuntimeError("พื้นที่ runtime ไม่พอสำหรับโมเดลและไฟล์ผลลัพธ์")
-    for name,url,digest,size in weights:
-        dest = COMFY/"models"/name
-        if dest.is_file() and dest.stat().st_size == size and checksum(dest) == digest:
-            continue
-        dest.parent.mkdir(parents=True,exist_ok=True)
-        partial = dest.with_suffix(".part")
-        existing = partial.stat().st_size if partial.is_file() else 0
-        if shutil.disk_usage(dest.parent).free < max(0, size - existing) + 2*1024**3:
-            raise RuntimeError("พื้นที่ runtime ไม่พอสำหรับ " + dest.name)
-        report("ดาวน์โหลด " + dest.name)
-        _download_with_resume(url, partial, size, report, dest.name)
-        if partial.stat().st_size != size or checksum(partial) != digest:
-            partial.unlink(missing_ok=True)
-            raise RuntimeError("ดาวน์โหลดไม่ครบหรือ SHA-256 ไม่ตรง " + dest.name)
-        partial.replace(dest)
+    with _MODEL_DOWNLOAD_LOCK:
+        required = sum(size for name,_,_,size in weights if not (COMFY/"models"/name).is_file())
+        if shutil.disk_usage(COMFY).free < required + 2*1024**3:
+            raise RuntimeError("พื้นที่ runtime ไม่พอสำหรับโมเดลและไฟล์ผลลัพธ์")
+        for name,url,digest,size in weights:
+            dest = COMFY/"models"/name
+            if dest.is_file() and dest.stat().st_size == size and checksum(dest) == digest:
+                continue
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            partial = dest.with_suffix(".part")
+            existing = partial.stat().st_size if partial.is_file() else 0
+            if shutil.disk_usage(dest.parent).free < max(0, size - existing) + 2*1024**3:
+                raise RuntimeError("พื้นที่ runtime ไม่พอสำหรับ " + dest.name)
+            report("ดาวน์โหลด " + dest.name)
+            _download_with_resume(url, partial, size, report, dest.name)
+            if partial.stat().st_size != size or checksum(partial) != digest:
+                partial.unlink(missing_ok=True)
+                raise RuntimeError("ดาวน์โหลดไม่ครบหรือ SHA-256 ไม่ตรง " + dest.name)
+            partial.replace(dest)
     report("เปิด ComfyUI ใน runtime")
     log = COMFY.parent/"comfy.log"
     listen_host = os.environ.get("COMFY_HOST", os.environ.get("WORKER_HOST", "127.0.0.1"))

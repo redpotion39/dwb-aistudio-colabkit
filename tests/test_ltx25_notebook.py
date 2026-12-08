@@ -100,8 +100,8 @@ class TestLTX25DramaNotebook(unittest.TestCase):
         self.assertIn("LTXVDualCFGGuider", classes_hq)
 
     def test_exported_notebook_ast_cloudflare_default_and_fastapi_boot(self) -> None:
-        nb_path = Path(r"D:\Vproject\bdub\notebooks\ltx25_drama_colab.ipynb")
-        self.assertTrue(nb_path.is_file())
+        nb_path = Path(__file__).resolve().parents[2] / "bdub" / "notebooks" / "ltx25_drama_colab.ipynb"
+        self.assertTrue(nb_path.is_file(), f"Missing exported notebook: {nb_path}")
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         self.assertEqual(nb.get("nbformat"), 4)
         for idx, cell in enumerate(nb["cells"]):

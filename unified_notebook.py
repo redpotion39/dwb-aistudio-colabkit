@@ -1518,7 +1518,7 @@ def build_unified_notebook(
                 'os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"\n'
                 'os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"\n'
                 '!nvidia-smi || echo "No GPU detected - running in CPU test mode (bdub only)"\n'
-                '!if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v sox >/dev/null 2>&1; then apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y ffmpeg sox libsox-fmt-all >/dev/null 2>&1 || true; fi\n'
+                '!if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v sox >/dev/null 2>&1 || ! python3 -Im ensurepip --version >/dev/null 2>&1; then apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y ffmpeg sox libsox-fmt-all python3-venv libsndfile1 >/dev/null 2>&1 || true; fi\n'
                 '!python3 -c \'import subprocess,sys,torch; g=subprocess.run(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],capture_output=True,text=True).stdout.upper(); arch=getattr(torch.cuda,"get_arch_list",lambda:[])(); need=("5090" in g or "5080" in g or "B200" in g) and "sm_120" not in arch; print("[Blackwell] Upgrading PyTorch to cu128..." if need else f"[PyTorch] {torch.__version__} OK"); sys.exit(42 if need else 0)\' || pip install -q --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128\n'
                 '!pip install -q --prefer-binary "transformers>=4.51.0,<4.58.0" "diffusers>=0.30.2,<0.37.0" "huggingface-hub>=0.34.0,<1.0" hf_transfer gguf sentencepiece protobuf av voxcpm audio-separator faster-whisper soundfile fastapi uvicorn pyngrok pythainlp nvidia-cublas-cu12 nvidia-cudnn-cu12\n'
                 "!pip install -q --prefer-binary onnxruntime-gpu || pip install -q --prefer-binary onnxruntime\n"
@@ -1583,7 +1583,7 @@ def build_dub_only_notebook(
                 'os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"\n'
                 'os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"\n'
                 '!nvidia-smi || echo "No GPU detected - running in CPU test mode"\n'
-                '!if ! command -v ffmpeg >/dev/null 2>&1; then apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y ffmpeg >/dev/null 2>&1 || true; fi\n'
+                '!if ! command -v ffmpeg >/dev/null 2>&1 || ! python3 -Im ensurepip --version >/dev/null 2>&1; then apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y ffmpeg libsndfile1 python3-venv >/dev/null 2>&1 || true; fi\n'
                 '!python3 -c \'import subprocess,sys,torch; g=subprocess.run(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],capture_output=True,text=True).stdout.upper(); arch=getattr(torch.cuda,"get_arch_list",lambda:[])(); need=("5090" in g or "5080" in g or "B200" in g) and "sm_120" not in arch; print("[Blackwell] Upgrading PyTorch to cu128..." if need else f"[PyTorch] {torch.__version__} OK"); sys.exit(42 if need else 0)\' || pip install -q --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128\n'
                 '!pip install -q --prefer-binary "transformers>=4.51.0,<4.58.0" voxcpm faster-whisper soundfile fastapi uvicorn pyngrok pythainlp huggingface_hub hf_transfer\n'
                 "!if [ ! -x /usr/local/bin/cloudflared ]; then curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared; fi\n"

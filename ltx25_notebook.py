@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 !nvidia-smi || echo "No GPU detected"
-!if ! command -v ffmpeg >/dev/null 2>&1; then apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y ffmpeg >/dev/null 2>&1 || true; fi
+!if ! command -v ffmpeg >/dev/null 2>&1 || ! python3 -Im ensurepip --version >/dev/null 2>&1; then apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y ffmpeg libsndfile1 python3-venv >/dev/null 2>&1 || true; fi
 !python3 -c 'import subprocess,sys,torch; g=subprocess.run(["nvidia-smi","--query-gpu=name","--format=csv,noheader"],capture_output=True,text=True).stdout.upper(); arch=getattr(torch.cuda,"get_arch_list",lambda:[])(); need=("5090" in g or "5080" in g or "B200" in g) and "sm_120" not in arch; print("[Blackwell RTX 5090] Upgrading PyTorch to cu128..." if need else f"[PyTorch] {torch.__version__} OK"); sys.exit(42 if need else 0)' || pip install -q --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
 !pip install -q --prefer-binary fastapi uvicorn pydantic huggingface_hub hf_transfer gguf sentencepiece protobuf av pyngrok
 !if [ ! -x /usr/local/bin/cloudflared ]; then curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared; fi

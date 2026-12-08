@@ -266,7 +266,24 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         zero_mask = add("audio_lock_mask", "SolidMask", value=0.0, width=64, height=64)
         locked_audio = add("audio_lock", "SetLatentNoiseMask", samples=["sep_av", 1], mask=zero_mask)
         concat_av = add("concat_av", "LTXVConcatAVLatent", video_latent=up_video, audio_latent=locked_audio)
-        add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
+        sol_model = add(
+            "sol_attn",
+            "BlockSparseAttention",
+            model=shifted,
+            selection="sol-attn",
+            **{
+                "selection.tau": 1.3,
+                "start_percent": 0.2,
+                "end_percent": 1.0,
+                "dense_blocks": "",
+                "min_tokens": 12288,
+                "extra_tokens": 256,
+                "sink_conditioning": "exact_kv_and_rows",
+                "verbose": False,
+            },
+        )
+        guide_2x = add("guider_2x", "BasicGuider", model=sol_model, conditioning=positive)
+        add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide_2x, sampler=sampler,
             sigmas=["split_sigmas", 1], latent_image=concat_av)
         images = add("frames", "VAEDecode", vae=vae, samples=["sample_2x", 1])
         audio = add("sound", "VAEDecodeAudio", vae=av, samples=["sep_av", 1])
@@ -295,7 +312,24 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         zero_mask = add("audio_lock_mask", "SolidMask", value=0.0, width=64, height=64)
         locked_audio = add("audio_lock", "SetLatentNoiseMask", samples=["sep_av", 1], mask=zero_mask)
         concat_av = add("concat_av", "LTXVConcatAVLatent", video_latent=up_video, audio_latent=locked_audio)
-        add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
+        sol_model = add(
+            "sol_attn",
+            "BlockSparseAttention",
+            model=shifted,
+            selection="sol-attn",
+            **{
+                "selection.tau": 1.3,
+                "start_percent": 0.2,
+                "end_percent": 1.0,
+                "dense_blocks": "",
+                "min_tokens": 12288,
+                "extra_tokens": 256,
+                "sink_conditioning": "exact_kv_and_rows",
+                "verbose": False,
+            },
+        )
+        guide_2x = add("guider_2x", "BasicGuider", model=sol_model, conditioning=positive)
+        add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide_2x, sampler=sampler,
             sigmas=["split_sigmas", 1], latent_image=concat_av)
         images = add("frames", "VAEDecode", vae=vae, samples=["sample_2x", 1])
         audio = add("sound", "VAEDecodeAudio", vae=av, samples=["sep_av", 1])

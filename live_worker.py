@@ -177,6 +177,8 @@ def install_comfy(recipe):
         if recipe in (SEVEN_PLUS_ONE_RECIPE, FINISH_1088_RECIPE):
             checkout(COMFY/"custom_nodes/Comfyui_Minimax_h3_latent_Upscaler",
                      "https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler.git", "f34cadb19f10fee7e36091b690cac39b4eb40573", py_exec=py_exec)
+            checkout(COMFY/"custom_nodes/H3-Optimizations",
+                     "https://github.com/Zironic/H3-Optimizations.git", "c86419305a4563b54aa988722ef7c0dcb465a385", py_exec=py_exec)
         if recipe in (DRAFT_544_RECIPE, FINISH_1088_RECIPE):
             checkout(COMFY/"custom_nodes/ComfyUI-H3-Motion-Context",
                      "https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context.git", "518c083d11d80fa5920222ad89889924ee4401c9", py_exec=py_exec)

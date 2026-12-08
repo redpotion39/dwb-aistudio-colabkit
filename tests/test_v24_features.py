@@ -167,6 +167,95 @@ class TestV24Features(unittest.TestCase):
                 else:
                     os.environ["WORKER_ROOT"] = prev
 
+    def test_h3_loop_megapixels_v2v_and_download_416_recovery(self) -> None:
+        import urllib.error
+        import live_worker
+
+        img1 = "assets/" + "a" * 64 + ".png"
+        vid1 = "video/" + "e" * 64 + ".mp4"
+        raw_loop = {
+            "prompt": "Seamless loop <Picture 1>",
+            "aspect_ratio": "9:16",
+            "seconds": 5,
+            "megapixels": 0.5,
+            "loop": {"pad_clips": 1, "views": 1, "rotate": True},
+            "references": [{"picture": 1, "image": img1}],
+            "video_refs": [vid1],
+        }
+        w, h, _ = live_recipe.geometry(raw_loop)
+        self.assertEqual((w, h), (544, 960))
+        paths = live_recipe.media_paths(raw_loop)
+        self.assertEqual(paths, [img1, vid1])
+        graph = live_recipe.make_graph(raw_loop, 123, "a" * 32)
+        self.assertEqual(graph["loop_patch"]["class_type"], "MiniMaxH3Loop")
+        self.assertEqual(graph["loop_decode"]["class_type"], "MiniMaxH3LoopDecode")
+        self.assertEqual(graph["load_video1"]["class_type"], "LoadVideo")
+        self.assertEqual(graph["vid_parts1"]["class_type"], "GetVideoComponents")
+        self.assertEqual(graph["condition"]["inputs"]["ref_videos.ref_video_0"], ["vid_parts1", 0])
+
+        with tempfile.TemporaryDirectory() as td:
+            part = Path(td) / "weights.part"
+            part.write_bytes(b"abcde")
+            # Exact-size .part must not issue Range >= size (HTTP 416)
+            with mock.patch("live_worker.urlopen") as m_open:
+                live_worker._download_with_resume("https://example.com/w.safetensors", part, 5, lambda _m: None, "w")
+                m_open.assert_not_called()
+
+            # HTTP 416 on partial file unlinks partial and retries cleanly from byte 0
+            part.write_bytes(b"12")
+
+            class FakeResp:
+                status = 200
+
+                def __init__(self, data: bytes) -> None:
+                    self._buf = io.BytesIO(data)
+
+                def read(self, n: int = -1) -> bytes:
+                    return self._buf.read(n)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+            calls = {"n": 0}
+
+            def fake_urlopen(req, timeout=180):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise urllib.error.HTTPError(req.full_url, 416, "Range Not Satisfiable", {}, None)
+                self.assertNotIn("Range", req.headers)
+                return FakeResp(b"hello!")
+
+            with mock.patch("live_worker.urlopen", side_effect=fake_urlopen):
+                live_worker._download_with_resume("https://example.com/w.safetensors", part, 6, lambda _m: None, "w")
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(part.read_bytes(), b"hello!")
+
+    def test_qwen_error_extract_and_h3_pack_readiness(self) -> None:
+        err = colab_image_routes._extract_comfy_error({
+            "status_str": "error",
+            "messages": [["execution_error", {"node_type": "CLIPTextEncode", "exception_message": "bad tensor"}]],
+        })
+        self.assertEqual(err, "CLIPTextEncode: bad tensor")
+
+        with tempfile.TemporaryDirectory() as td:
+            prev = os.environ.get("WORKER_ROOT")
+            os.environ["WORKER_ROOT"] = td
+            try:
+                h3_m = Path(td) / "dwbkit" / "ComfyUI" / "models"
+                ckpt = h3_m / live_recipe.WEIGHTS[0][0]
+                ckpt.parent.mkdir(parents=True, exist_ok=True)
+                ckpt.write_bytes(b"x")
+                # Only 1 of 4 files present -> pack must NOT falsely report ready
+                self.assertFalse(colab_dashboard_routes._pack_is_ready("h3_omni"))
+            finally:
+                if prev is None:
+                    os.environ.pop("WORKER_ROOT", None)
+                else:
+                    os.environ["WORKER_ROOT"] = prev
+
 
 if __name__ == "__main__":
     unittest.main()

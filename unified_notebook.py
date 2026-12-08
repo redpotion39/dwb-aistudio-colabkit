@@ -31,7 +31,7 @@ sys.path.insert(0, str(_WORKER_ROOT / "dwbkit"))
 
 JOBS_DIR = Path("/tmp/h3_tunnel_jobs")
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
-SAFE_REL = re.compile(r"^(?:assets/[a-f0-9]{64}\.png|audio/[a-f0-9]{64}\.(?:wav|mp3|flac)|source\.mp4)$")
+SAFE_REL = re.compile(r"^(?:assets/[a-f0-9]{64}\.png|audio/[a-f0-9]{64}\.(?:wav|mp3|flac)|video/[a-f0-9]{64}\.mp4|source\.mp4)$")
 HEX32 = re.compile(r"^[a-f0-9]{32}$")
 
 _Q: queue.Queue[str] = queue.Queue()
@@ -43,8 +43,6 @@ _WORKER_STARTED = False
 _CURRENT = {"job": None, "detail": "", "phase": "ready"}
 _RELEASE_GPU_CB = None
 _GPU_LOCK = None
-_COMFY_PROC = None
-_COMFY_LOADED = None
 _MAX_RETAINED_H3_JOBS = 6
 _H3_JOB_TTL_SEC = 3600.0
 
@@ -81,24 +79,6 @@ def _prune_h3_jobs(keep_job_id: str | None = None) -> None:
                 shutil.rmtree(d, ignore_errors=True)
     except Exception:
         pass
-
-
-def release_h3_comfy() -> None:
-    """Terminate idle H3 ComfyUI child process so non-H3 GPU workloads reclaim VRAM."""
-    global _COMFY_PROC, _COMFY_LOADED
-    with _STATE_LOCK:
-        proc = _COMFY_PROC
-        _COMFY_PROC = None
-        _COMFY_LOADED = None
-    if proc is not None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=15)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
 
 
 def detect_h3_profile() -> tuple[bool, str | None, bool, str]:
@@ -262,6 +242,8 @@ def _worker_loop() -> None:
                     report(f"กำลังสร้างวิดีโอ H3 · {job.get('shot', '')}")
                     movie = live_worker.render(job, box)
                 proc_sec = round(time.monotonic() - run_start, 2)
+                with _STATE_LOCK:
+                    _CURRENT.update(phase="finalizing", detail="กำลังตรวจไฟล์ MP4...")
             probe = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(movie)])
             streams = [s["codec_type"] for s in json.loads(probe)["streams"]]
             if not {"audio", "video"}.issubset(streams):
@@ -337,7 +319,7 @@ def build_h3_router(verify_token, release_gpu_cb=None, gpu_lock=None) -> APIRout
                 raise HTTPException(status_code=400, detail=f"Invalid base64 for {rel}: {exc}") from exc
             dest = box / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if (rel.startswith("assets/") or rel.startswith("audio/")) and _sha256_bytes(raw) != dest.stem:
+            if (rel.startswith("assets/") or rel.startswith("audio/") or rel.startswith("video/")) and _sha256_bytes(raw) != dest.stem:
                 raise HTTPException(status_code=400, detail=f"Checksum mismatch for {rel}")
             if rel == "source.mp4" and body.source_sha256 and _sha256_bytes(raw) != body.source_sha256:
                 raise HTTPException(status_code=400, detail="Source MP4 checksum mismatch")

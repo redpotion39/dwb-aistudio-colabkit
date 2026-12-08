@@ -91,11 +91,29 @@ def _pack_is_ready(pack_id: str) -> bool:
     qwen_m = root / "qwen_comfy" / "models"
     h3_m = root / "dwbkit" / "ComfyUI" / "models"
     if pack_id == "qwen_t2i":
-        return (qwen_m / "diffusion_models" / "qwen_image_fp8_e4m3fn.safetensors").exists()
+        return (
+            (qwen_m / "diffusion_models" / "qwen_image_fp8_e4m3fn.safetensors").exists()
+            and (qwen_m / "text_encoders" / "qwen_2.5_vl_7b_fp8_scaled.safetensors").exists()
+            and (qwen_m / "vae" / "qwen_image_vae.safetensors").exists()
+        )
     if pack_id == "qwen_edit":
-        return (qwen_m / "diffusion_models" / "qwen_image_edit_fp8_e4m3fn.safetensors").exists()
+        return (
+            (qwen_m / "diffusion_models" / "qwen_image_edit_fp8_e4m3fn.safetensors").exists()
+            and (qwen_m / "text_encoders" / "qwen_2.5_vl_7b_fp8_scaled.safetensors").exists()
+            and (qwen_m / "vae" / "qwen_image_vae.safetensors").exists()
+        )
     if pack_id == "h3_omni":
-        return (h3_m / "diffusion_models" / "redcraftMinimaxH3REDMIX_h3A2AREDMinimax.safetensors").exists()
+        try:
+            dwbkit = str(root / "dwbkit")
+            if dwbkit not in sys.path:
+                sys.path.insert(0, dwbkit)
+            import live_recipe
+            return all(
+                (h3_m / name).is_file() and (h3_m / name).stat().st_size == size
+                for name, _, _, size in live_recipe.WEIGHTS
+            )
+        except Exception:
+            return (h3_m / "diffusion_models" / "redcraftMinimaxH3REDMIX_h3A2AREDMinimax.safetensors").exists()
     if pack_id == "ltx25_msr":
         return (root / "ltx25_model_config.json").is_file()
     if pack_id == "audio_suite":
@@ -140,7 +158,7 @@ def _run_pack_download(pack_id: str) -> None:
             weights = live_recipe.WEIGHTS
             for name, url, digest, size in weights:
                 dest = live_worker.COMFY / "models" / name
-                if dest.is_file() and dest.stat().st_size == size:
+                if dest.is_file() and dest.stat().st_size == size and live_recipe.checksum(dest) == digest:
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 partial = dest.with_suffix(".part")

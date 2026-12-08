@@ -5,10 +5,12 @@ import os
 import re
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -19,6 +21,15 @@ WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/conten
 COMFY = WORKER_ROOT / "dwbkit" / "ComfyUI"
 API = "http://127.0.0.1:8188"
 _MODEL_DOWNLOAD_LOCK = threading.Lock()
+_DL_LOCK = threading.Lock()
+_REQS_SKIP = {"torch", "torchvision", "torchaudio"}
+_COMFY_ISOLATED_PKGS = (
+    "comfy-aimdo",
+    "comfy-kitchen",
+    "comfyui-frontend-package",
+    "comfyui-workflow-templates",
+    "comfyui-embedded-docs",
+)
 
 
 def write_json(path, value):
@@ -38,12 +49,65 @@ def request(path, data=None):
         return json.load(reply)
 
 
-def checkout(path, url, commit):
+def _venv_python(venv_dir: Path) -> Path:
+    win_py = venv_dir / "Scripts" / "python.exe"
+    return win_py if win_py.is_file() else (venv_dir / "bin" / "python")
+
+
+def _ensure_comfy_python(recipe: str) -> str:
+    """Return an isolated --system-site-packages Python for H3 vs RelayVSR so pinned comfy-* pkgs never clash."""
+    venv_dir = WORKER_ROOT / ("relay_venv" if recipe == relay.RECIPE else "h3_venv")
+    py = _venv_python(venv_dir)
+    if py.is_file():
+        return str(py)
+    try:
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)], check=True)
+        py = _venv_python(venv_dir)
+        if py.is_file():
+            return str(py)
+    except Exception:
+        pass
+    return sys.executable
+
+
+def _install_reqs_isolated(py_exec: str, req_file: Path, marker: Path) -> None:
+    if marker.is_file():
+        return
+    raw_lines = [ln.strip() for ln in req_file.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    filtered: list[str] = []
+    pinned_comfy: list[str] = []
+    for ln in raw_lines:
+        pkg = re.split(r"[=<>!~;\[]", ln, maxsplit=1)[0].strip().lower()
+        if pkg in _REQS_SKIP:
+            continue
+        filtered.append(ln)
+        if pkg in _COMFY_ISOLATED_PKGS:
+            pinned_comfy.append(ln)
+    tmp_req = WORKER_ROOT / f".{marker.name}.txt"
+    tmp_req.parent.mkdir(parents=True, exist_ok=True)
+    tmp_req.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+    try:
+        subprocess.run([py_exec, "-m", "pip", "install", "-q", "-r", str(tmp_req)], check=True)
+        if pinned_comfy and py_exec != sys.executable:
+            # Force pinned comfy-* packages into the isolated venv so system site-packages downgrades cannot leak in.
+            subprocess.run(
+                [py_exec, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", *pinned_comfy],
+                check=True,
+            )
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("ok\n", encoding="utf-8")
+    finally:
+        tmp_req.unlink(missing_ok=True)
+
+
+def checkout(path, url, commit, py_exec=None, install_reqs=True):
     if not (path/".git").is_dir():
         subprocess.run(["git","clone","--filter=blob:none","--no-checkout",url,str(path)],check=True)
     subprocess.run(["git","-C",str(path),"checkout","--detach",commit],check=True)
-    if (path/"requirements.txt").exists():
-        subprocess.run([sys.executable,"-m","pip","install","-q","-r",str(path/"requirements.txt")],check=True)
+    if install_reqs and (path/"requirements.txt").exists():
+        exec_py = py_exec or sys.executable
+        tag = re.sub(r"[^a-zA-Z0-9._-]", "_", f"{path.name}_{commit[:12]}_{Path(exec_py).parent.parent.name}")
+        _install_reqs_isolated(exec_py, path/"requirements.txt", WORKER_ROOT / f".deps_{tag}.ok")
 
 
 def install_comfy(recipe):
@@ -51,17 +115,19 @@ def install_comfy(recipe):
         # Keep the tested H3 runtime while Relay uses a revision with native VSR nodes.
         commit = ("b27006af3d753e4a94cd703d9a2432b68a7e6865" if recipe == relay.RECIPE
                   else "6b747c0428c343e1417219641db93a4fb7cb69ae")
-        checkout(COMFY, "https://github.com/Comfy-Org/ComfyUI.git", commit)
+        py_exec = _ensure_comfy_python(recipe)
+        checkout(COMFY, "https://github.com/Comfy-Org/ComfyUI.git", commit, py_exec=py_exec)
         checkout(COMFY/"custom_nodes/ComfyUI-VideoHelperSuite",
-                 "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git","4ee72c065db22c9d96c2427954dc69e7b908444b")
+                 "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git","4ee72c065db22c9d96c2427954dc69e7b908444b", py_exec=py_exec)
         if recipe == T4_RECIPE:
             checkout(COMFY/"custom_nodes/ComfyUI-KJNodes",
-                     "https://github.com/kijai/ComfyUI-KJNodes.git", "60cd6bc1870db94c6eeb05fbe455147a8e91c4e9")
+                     "https://github.com/kijai/ComfyUI-KJNodes.git", "60cd6bc1870db94c6eeb05fbe455147a8e91c4e9", py_exec=py_exec)
         if recipe != relay.RECIPE:
             checkout(COMFY/"custom_nodes/ComfyUI-MiniMaxH3-Loop",
-                     "https://github.com/pxl-pshr/ComfyUI-MiniMaxH3-Loop.git", "e18b1de3d41f5dd8f4ad5fcdc50a72264d2746e6")
+                     "https://github.com/pxl-pshr/ComfyUI-MiniMaxH3-Loop.git", "e18b1de3d41f5dd8f4ad5fcdc50a72264d2746e6", py_exec=py_exec)
         if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
             raise RuntimeError("ต้องมี ffmpeg และ ffprobe ใน runtime")
+        return py_exec
 
 
 def _hf_token():
@@ -75,52 +141,63 @@ def _hf_token():
 
 
 def _download_with_resume(url, partial, expected_size, report, label):
-    """Resumable HTTP downloader with HF_TOKEN auth header and progress reporting."""
-    tok = _hf_token()
-    existing = partial.stat().st_size if partial.is_file() else 0
-    if existing == expected_size and expected_size > 0:
-        return
-    if existing > expected_size:
-        partial.unlink(missing_ok=True)
-        existing = 0
-
-    headers = {"User-Agent": "vdolab-worker/2.5"}
-    if tok and "huggingface.co" in url:
-        headers["Authorization"] = f"Bearer {tok}"
-    if existing > 0:
-        headers["Range"] = f"bytes={existing}-"
-
-    req = Request(url, headers=headers)
-    try:
-        resp_ctx = urlopen(req, timeout=180)
-    except Exception as exc:
-        if getattr(exc, "code", None) == 416:
+    """Resumable HTTP downloader with HF_TOKEN auth, 416 auto-recovery, and progress reporting."""
+    with _DL_LOCK:
+        tok = _hf_token()
+        existing = partial.stat().st_size if partial.is_file() else 0
+        if existing == expected_size and expected_size > 0:
+            return
+        if existing > expected_size:
             partial.unlink(missing_ok=True)
-            headers.pop("Range", None)
             existing = 0
-            resp_ctx = urlopen(Request(url, headers=headers), timeout=180)
-        else:
-            raise
-    with resp_ctx as response:
-        status = getattr(response, "status", 200)
-        mode = "ab" if (existing > 0 and status == 206) else "wb"
-        downloaded = existing if mode == "ab" else 0
-        t0 = time.monotonic()
-        last_rep = 0.0
-        with partial.open(mode) as stream:
-            for block in iter(lambda: response.read(4 * 1024 * 1024), b""):
-                stream.write(block)
-                downloaded += len(block)
-                now = time.monotonic()
-                if now - last_rep >= 2.0 or downloaded >= expected_size:
-                    elapsed = max(0.1, now - t0)
-                    mbps = (downloaded - (existing if mode == "ab" else 0)) / (1024 * 1024) / elapsed
-                    pct = min(100.0, downloaded * 100.0 / max(1, expected_size))
-                    report(f"ดาวน์โหลด {label}: {pct:.1f}% ({downloaded / (1024**3):.2f}/{expected_size / (1024**3):.2f} GB, {mbps:.1f} MB/s)")
-                    last_rep = now
+
+        for attempt in range(2):
+            headers = {"User-Agent": "vdolab-worker/2.5"}
+            if tok and "huggingface.co" in url:
+                headers["Authorization"] = f"Bearer {tok}"
+            if existing > 0:
+                headers["Range"] = f"bytes={existing}-"
+
+            req = Request(url, headers=headers)
+            try:
+                with urlopen(req, timeout=180) as response:
+                    status = getattr(response, "status", 200)
+                    mode = "ab" if (existing > 0 and status == 206) else "wb"
+                    downloaded = existing if mode == "ab" else 0
+                    t0 = time.monotonic()
+                    last_rep = 0.0
+                    with partial.open(mode) as stream:
+                        for block in iter(lambda: response.read(4 * 1024 * 1024), b""):
+                            stream.write(block)
+                            downloaded += len(block)
+                            now = time.monotonic()
+                            if now - last_rep >= 2.0 or downloaded >= expected_size:
+                                elapsed = max(0.1, now - t0)
+                                mbps = (downloaded - (existing if mode == "ab" else 0)) / (1024 * 1024) / elapsed
+                                pct = min(100.0, downloaded * 100.0 / max(1, expected_size))
+                                report(f"ดาวน์โหลด {label}: {pct:.1f}% ({downloaded / (1024**3):.2f}/{expected_size / (1024**3):.2f} GB, {mbps:.1f} MB/s)")
+                                last_rep = now
+                return
+            except Exception as exc:
+                if getattr(exc, "code", None) == 416 and attempt == 0:
+                    partial.unlink(missing_ok=True)
+                    existing = 0
+                    continue
+                raise
+
+
+def _wait_port_free(port: int = 8188, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return
+        time.sleep(0.4)
 
 
 def setup(report, recipe):
+    py_exec = _ensure_comfy_python(recipe)
     weights = {relay.RECIPE: relay.WEIGHTS, T4_RECIPE: T4_WEIGHTS, RECIPE: WEIGHTS}[recipe]
     with _MODEL_DOWNLOAD_LOCK:
         required = sum(size for name,_,_,size in weights if not (COMFY/"models"/name).is_file())
@@ -142,9 +219,13 @@ def setup(report, recipe):
                 raise RuntimeError("ดาวน์โหลดไม่ครบหรือ SHA-256 ไม่ตรง " + dest.name)
             partial.replace(dest)
     report("เปิด ComfyUI ใน runtime")
+    subprocess.run(["pkill", "-f", "qwen_comfy/main.py"], stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-f", "ltx25_comfy/main.py"], stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-f", "dwbkit/ComfyUI/main.py"], stderr=subprocess.DEVNULL)
+    _wait_port_free(8188, timeout=15.0)
     log = COMFY.parent/"comfy.log"
     listen_host = os.environ.get("COMFY_HOST", os.environ.get("WORKER_HOST", "127.0.0.1"))
-    command = [sys.executable, "main.py", "--listen", listen_host, "--port", "8188", "--disable-auto-launch"]
+    command = [py_exec, str(COMFY / "main.py"), "--listen", listen_host, "--port", "8188", "--disable-auto-launch"]
     if recipe == T4_RECIPE:
         command.extend(["--disable-pinned-memory", "--fp16-intermediates", "--disable-api-nodes",
                         "--reserve-vram", "0.9", "--fast-disk"])
@@ -155,7 +236,8 @@ def setup(report, recipe):
     try:
         for _ in range(150):
             if proc.poll() is not None:
-                raise RuntimeError(f"ComfyUI เปิดไม่ได้ ดู {log}")
+                tail = log.read_text(encoding="utf-8", errors="replace")[-600:] if log.is_file() else ""
+                raise RuntimeError(f"ComfyUI เปิดไม่ได้ (rc={proc.returncode}): {tail}")
             try:
                 types = request("/object_info")
             except OSError:

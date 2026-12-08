@@ -70,13 +70,14 @@ def media_paths(raw):
         raise ValueError("Invalid video_refs (max 2)")
     if not refs and not video_refs and not raw.get("first_frame"):
         raise ValueError("I2V mode requires first_frame when references and video_refs are empty")
-    paths = [r["image"] for r in refs]
+    img_paths = [r["image"] for r in refs]
     if raw.get("first_frame"):
-        paths.append(raw["first_frame"])
+        img_paths.append(raw["first_frame"])
     if raw.get("last_frame"):
-        paths.append(raw["last_frame"])
-    if paths and not all(isinstance(p, str) and ASSET_PATH.fullmatch(p) for p in paths):
+        img_paths.append(raw["last_frame"])
+    if img_paths and not all(isinstance(p, str) and ASSET_PATH.fullmatch(p) for p in img_paths):
         raise ValueError("Invalid shot image")
+    paths = list(img_paths)
     for vp in video_refs:
         if not isinstance(vp, str) or not VIDEO_PATH.fullmatch(vp):
             raise ValueError(f"Invalid video reference: {vp}")
@@ -100,11 +101,13 @@ def geometry(raw, recipe=RECIPE):
         raise ValueError("Expected 4–15 seconds")
     if recipe == T4_RECIPE and seconds > T4_MAX_SECONDS:
         raise ValueError(f"โหมดพรีวิว T4 รองรับช็อต 4–{T4_MAX_SECONDS} วินาที")
+    req_mp = raw.get("megapixels")
     if recipe == T4_RECIPE:
         megapixels = .08
+    elif req_mp is not None and float(req_mp) > 0:
+        megapixels = max(0.08, min(1.5, float(req_mp)))
     else:
-        req_mp = raw.get("megapixels")
-        megapixels = max(0.15, min(1.2, float(req_mp))) if (req_mp is not None and float(req_mp) > 0) else .9
+        megapixels = .5
     scale = math.sqrt(megapixels * 1024**2 / (w*h))
     frames = seconds*FPS
     return round(w*scale/32)*32, round(h*scale/32)*32, frames+(5-frames)%17
@@ -154,10 +157,10 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         for i,r in enumerate(raw.get("references") or []):
             inputs[f"ref_images.ref_image_{i}"] = add(f"picture{i+1}", "LoadImage", image=Path(r["image"]).name)
         for i, vp in enumerate((raw.get("video_refs") or [])[:2]):
-            v_node = add(f"video{i+1}", "LoadVideo", file=Path(vp).name)
-            add(f"video_comp{i+1}", "GetVideoComponents", video=v_node)
-            inputs[f"ref_videos.ref_video_{i}"] = [f"video_comp{i+1}", 0]
-            inputs[f"ref_video_audios.ref_video_audio_{i}"] = [f"video_comp{i+1}", 1]
+            vid_node = add(f"load_video{i+1}", "LoadVideo", file=Path(vp).name)
+            nodes[f"vid_parts{i+1}"] = {"class_type": "GetVideoComponents", "inputs": {"video": vid_node}}
+            inputs[f"ref_videos.ref_video_{i}"] = [f"vid_parts{i+1}", 0]
+            inputs[f"ref_video_audios.ref_video_audio_{i}"] = [f"vid_parts{i+1}", 1]
         for i, ap in enumerate((raw.get("audio_refs") or [])[:2]):
             inputs[f"ref_audios.ref_audio_{i}"] = add(f"audio{i+1}", "LoadAudio", audio=Path(ap).name)
         positive = add("condition", "MiniMaxH3ReferenceToVideo", **inputs)
@@ -179,8 +182,8 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
     latent = add("sample", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler, sigmas=sigmas,
                  latent_image=["condition",1])
     if loop_cfg and recipe != T4_RECIPE:
-        loop_dec = add("loop_decode", "MiniMaxH3LoopDecode", samples=latent, vae=vae, audio_vae=av, pad_clips=loop_pad)
-        images = loop_dec
+        add("loop_decode", "MiniMaxH3LoopDecode", samples=latent, vae=vae, audio_vae=av, pad_clips=loop_pad)
+        images = ["loop_decode", 0]
         audio = ["loop_decode", 1]
     else:
         images = add("frames", "VAEDecode", vae=vae, samples=latent)

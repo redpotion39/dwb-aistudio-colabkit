@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -23,6 +25,40 @@ WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/conten
 COMFY = WORKER_ROOT / "ltx25_comfy"
 API = "http://127.0.0.1:8188"
 CFG_PATH = WORKER_ROOT / "ltx25_model_config.json"
+_REQS_SKIP = {"torch", "torchvision", "torchaudio"}
+_LTX_ISOLATED_PKGS = (
+    "comfy-aimdo",
+    "comfy-kitchen",
+    "comfyui-frontend-package",
+    "comfyui-workflow-templates",
+    "comfyui-embedded-docs",
+    "av",
+)
+
+
+def _ltx_python() -> str:
+    venv_dir = WORKER_ROOT / "ltx25_venv"
+    win_py = venv_dir / "Scripts" / "python.exe"
+    py = win_py if win_py.is_file() else (venv_dir / "bin" / "python")
+    if py.is_file():
+        return str(py)
+    try:
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)], check=True)
+        if py.is_file():
+            return str(py)
+    except Exception:
+        pass
+    return sys.executable
+
+
+def _wait_port_free(port: int = 8188, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return
+        time.sleep(0.4)
 
 
 def _comfy_req(path: str, data: dict | None = None) -> dict:
@@ -73,14 +109,28 @@ def ensure_ltx25_setup(
         rep("Cloning ComfyUI for LTX-2.5...")
         COMFY.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", "--depth", "1", "https://github.com/Comfy-Org/ComfyUI.git", str(COMFY)], check=True)
-    req_lines = [
-        ln for ln in (COMFY / "requirements.txt").read_text(encoding="utf-8").splitlines()
-        if ln.strip() and not ln.strip().startswith("#")
-        and ln.strip().lower().split("==")[0].split(">=")[0].split("<")[0].strip() not in ("torch", "torchvision", "torchaudio")
-    ]
-    tmp_req = Path("/tmp/ltx25_comfy_reqs.txt")
+    py_exec = _ltx_python()
+    req_lines: list[str] = []
+    isolated_pkgs: list[str] = []
+    for ln in (COMFY / "requirements.txt").read_text(encoding="utf-8").splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        pkg = re.split(r"[=<>!~;\[]", s, maxsplit=1)[0].strip().lower()
+        if pkg in _REQS_SKIP:
+            continue
+        req_lines.append(s)
+        if pkg in _LTX_ISOLATED_PKGS:
+            isolated_pkgs.append(s)
+    tmp_req = WORKER_ROOT / ".ltx25_comfy_reqs.txt"
+    tmp_req.parent.mkdir(parents=True, exist_ok=True)
     tmp_req.write_text("\n".join(req_lines) + "\n", encoding="utf-8")
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(tmp_req)], check=True)
+    try:
+        subprocess.run([py_exec, "-m", "pip", "install", "-q", "-r", str(tmp_req)], check=True)
+        if isolated_pkgs and py_exec != sys.executable:
+            subprocess.run([py_exec, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", *isolated_pkgs], check=True)
+    finally:
+        tmp_req.unlink(missing_ok=True)
 
     custom_repos = [
         ("ComfyUI-VideoHelperSuite", "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git"),
@@ -94,7 +144,7 @@ def ensure_ltx25_setup(
             subprocess.run(["git", "clone", "--depth", "1", url, str(dest)], check=True)
         req = dest / "requirements.txt"
         if req.is_file():
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(req)], check=True)
+            subprocess.run([py_exec, "-m", "pip", "install", "-q", "-r", str(req)], check=True)
 
     try:
         gpu_name = subprocess.check_output(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True).splitlines()[0].strip()
@@ -181,11 +231,13 @@ def start_comfy(gpu_tier: str, report) -> subprocess.Popen:
     cfg = load_model_config()
     report("กำลังเปิด ComfyUI สำหรับ LTX-2.5")
     subprocess.run(["pkill", "-f", "ltx25_comfy/main.py"], stderr=subprocess.DEVNULL)
-    time.sleep(0.5)
+    subprocess.run(["pkill", "-f", "qwen_comfy/main.py"], stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-f", "dwbkit/ComfyUI/main.py"], stderr=subprocess.DEVNULL)
+    _wait_port_free(8188, timeout=15.0)
 
     log = WORKER_ROOT / "ltx25_comfy.log"
     listen_host = os.environ.get("COMFY_HOST", os.environ.get("WORKER_HOST", "127.0.0.1"))
-    cmd = [sys.executable, str(COMFY / "main.py"), "--listen", listen_host, "--port", "8188", "--disable-auto-launch"]
+    cmd = [_ltx_python(), str(COMFY / "main.py"), "--listen", listen_host, "--port", "8188", "--disable-auto-launch"]
     if gpu_tier == "t4":
         cmd.extend(["--lowvram", "--disable-pinned-memory", "--reserve-vram", "1.0"])
     elif gpu_tier == "l4":

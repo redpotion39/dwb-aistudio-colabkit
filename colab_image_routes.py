@@ -10,7 +10,9 @@ import json
 import math
 import os
 import random
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -29,13 +31,21 @@ from pydantic import BaseModel, Field
 _RELEASE_GPU_CB: Callable[[str], None] | None = None
 _GPU_LOCK: Any = None
 _WORKER_ROOT = Path(os.environ.get("WORKER_ROOT") or ("/content" if Path("/content").is_dir() else "/workspace/vdolab_worker"))
-_COMFY_DIR = _WORKER_ROOT / "dwbkit" / "ComfyUI"
 _COMFY_API = "http://127.0.0.1:8188"
 _COMFY_PROC: subprocess.Popen | None = None
 _IMAGE_JOBS: dict[str, dict[str, Any]] = {}
 _IMAGE_JOBS_LOCK = threading.Lock()
 _MAX_RETAINED_JOBS = 12
 _JOB_TTL_SEC = 900.0
+_REQS_SKIP = {"torch", "torchvision", "torchaudio"}
+_QWEN_ISOLATED_PKGS = (
+    "comfy-aimdo",
+    "comfy-kitchen",
+    "comfyui-frontend-package",
+    "comfyui-workflow-templates",
+    "comfyui-embedded-docs",
+    "av",
+)
 
 QWEN_TEXT_ENCODER = ("Comfy-Org/Qwen-Image_ComfyUI", "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors", "text_encoders")
 QWEN_VAE = ("Comfy-Org/Qwen-Image_ComfyUI", "split_files/vae/qwen_image_vae.safetensors", "vae")
@@ -224,6 +234,59 @@ def _pack_extra_refs(images_bytes: list[bytes], input_dir: Path, prefix: str) ->
     return saved
 
 
+def _venv_python(venv_dir: Path) -> Path:
+    win_py = venv_dir / "Scripts" / "python.exe"
+    return win_py if win_py.is_file() else (venv_dir / "bin" / "python")
+
+
+def _qwen_python() -> str:
+    """Return an isolated --system-site-packages Python for qwen_comfy so H3/MuseTalk cannot clobber comfy-* deps."""
+    venv_dir = _worker_root() / "qwen_venv"
+    py = _venv_python(venv_dir)
+    if py.is_file():
+        return str(py)
+    try:
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)], check=True)
+        py = _venv_python(venv_dir)
+        if py.is_file():
+            return str(py)
+    except Exception:
+        pass
+    return sys.executable
+
+
+def _ensure_qwen_deps(comfy: Path) -> str:
+    py_exec = _qwen_python()
+    marker = _worker_root() / ".deps_qwen_comfy.ok"
+    req_path = comfy / "requirements.txt"
+    if marker.is_file() or not req_path.is_file():
+        return py_exec
+    raw_lines = [ln.strip() for ln in req_path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    req_lines: list[str] = []
+    isolated_pkgs: list[str] = []
+    for ln in raw_lines:
+        pkg = re.split(r"[=<>!~;\[]", ln, maxsplit=1)[0].strip().lower()
+        if pkg in _REQS_SKIP:
+            continue
+        req_lines.append(ln)
+        if pkg in _QWEN_ISOLATED_PKGS:
+            isolated_pkgs.append(ln)
+    tmp_req = _worker_root() / ".qwen_comfy_reqs.txt"
+    tmp_req.parent.mkdir(parents=True, exist_ok=True)
+    tmp_req.write_text("\n".join(req_lines) + "\n", encoding="utf-8")
+    try:
+        subprocess.run([py_exec, "-m", "pip", "install", "-q", "-r", str(tmp_req)], check=True)
+        if isolated_pkgs and py_exec != sys.executable:
+            subprocess.run(
+                [py_exec, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", *isolated_pkgs],
+                check=True,
+            )
+        marker.write_text("ok\n", encoding="utf-8")
+    finally:
+        tmp_req.unlink(missing_ok=True)
+    return py_exec
+
+
 def ensure_qwen_weights(mode: str = "both", progress_cb: Callable[[str], None] | None = None) -> dict[str, str]:
     """Ensure ComfyUI and requested Qwen-Image FP8 weights are installed (symlinked, no duplicates)."""
     from huggingface_hub import hf_hub_download
@@ -235,14 +298,7 @@ def ensure_qwen_weights(mode: str = "both", progress_cb: Callable[[str], None] |
             progress_cb("Cloning ComfyUI for Qwen Image...")
         comfy.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", "--depth", "1", "https://github.com/Comfy-Org/ComfyUI.git", str(comfy)], check=True)
-        req_lines = [
-            ln for ln in (comfy / "requirements.txt").read_text(encoding="utf-8").splitlines()
-            if ln.strip() and not ln.strip().startswith("#")
-            and ln.strip().lower().split("==")[0].split(">=")[0].split("<")[0].strip() not in ("torch", "torchvision", "torchaudio")
-        ]
-        tmp_req = Path("/tmp/qwen_comfy_reqs.txt")
-        tmp_req.write_text("\n".join(req_lines) + "\n", encoding="utf-8")
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(tmp_req)], check=True)
+    _ensure_qwen_deps(comfy)
 
     specs = [QWEN_TEXT_ENCODER, QWEN_VAE]
     if mode in ("t2i", "both"):
@@ -294,6 +350,16 @@ def _comfy_req(path: str, data: dict | None = None) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _wait_port_free(port: int = 8188, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return
+        time.sleep(0.4)
+
+
 def _ensure_comfy_running() -> None:
     global _COMFY_PROC
     try:
@@ -306,16 +372,18 @@ def _ensure_comfy_running() -> None:
     subprocess.run(["pkill", "-f", "qwen_comfy/main.py"], stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-f", "ComfyUI/main.py"], stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-f", "ltx25_comfy/main.py"], stderr=subprocess.DEVNULL)
-    time.sleep(0.5)
+    _wait_port_free(8188, timeout=15.0)
     comfy = _comfy_dir()
+    py_exec = _ensure_qwen_deps(comfy)
     listen_host = os.environ.get("COMFY_HOST", os.environ.get("WORKER_HOST", "127.0.0.1"))
     log_path = comfy.parent / "comfy_qwen.log"
-    cmd = [sys.executable, str(comfy / "main.py"), "--listen", listen_host, "--port", "8188", "--disable-auto-launch"]
+    cmd = [py_exec, str(comfy / "main.py"), "--listen", listen_host, "--port", "8188", "--disable-auto-launch"]
     with log_path.open("wb") as lf:
         _COMFY_PROC = subprocess.Popen(cmd, cwd=str(comfy), stdout=lf, stderr=subprocess.STDOUT)
     for _ in range(90):
         if _COMFY_PROC.poll() is not None:
-            raise RuntimeError(f"ComfyUI exited early; check {log_path}")
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-600:] if log_path.is_file() else ""
+            raise RuntimeError(f"ComfyUI exited early (rc={_COMFY_PROC.returncode}): {tail}")
         try:
             info = _comfy_req("/object_info")
             missing = {"UNETLoader", "ModelSamplingAuraFlow", "TextEncodeQwenImageEditPlus"} - set(info.keys())
@@ -329,6 +397,17 @@ def _ensure_comfy_running() -> None:
     raise RuntimeError("ComfyUI did not become ready within 180s")
 
 
+def _extract_comfy_error(status_obj: dict[str, Any]) -> str:
+    for item in status_obj.get("messages") or []:
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and item[0] == "execution_error":
+            info = item[1] if isinstance(item[1], dict) else {}
+            node = info.get("node_type") or info.get("node_id") or "unknown"
+            msg = str(info.get("exception_message") or info.get("exception_type") or "").strip()
+            if msg:
+                return f"{node}: {msg[:350]}"
+    return str(status_obj)[:350]
+
+
 def _run_image_graph(workflow: dict[str, Any]) -> bytes:
     comfy = _comfy_dir()
     prompt_id = _comfy_req("/prompt", {"prompt": workflow})["prompt_id"]
@@ -338,8 +417,9 @@ def _run_image_graph(workflow: dict[str, Any]) -> bytes:
         if not hist:
             time.sleep(1.5)
             continue
-        if (hist.get("status") or {}).get("status_str") == "error":
-            raise RuntimeError(f"ComfyUI Qwen Image render failed: {hist.get('status')}")
+        status_obj = hist.get("status") or {}
+        if status_obj.get("status_str") == "error":
+            raise RuntimeError(f"ComfyUI Qwen Image render failed: {_extract_comfy_error(status_obj)}")
         imgs = ((hist.get("outputs") or {}).get("save") or {}).get("images") or []
         for item in reversed(imgs):
             out = (comfy / "output" / item.get("subfolder", "") / item["filename"]).resolve()

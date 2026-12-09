@@ -8,6 +8,9 @@ Adapted from 9AStudio's shared-encoder architecture:
 
 from __future__ import annotations
 
+import os
+import shutil
+from pathlib import Path
 from typing import Any
 
 H3_IMAGE_UNET = (
@@ -25,6 +28,26 @@ H3_IMAGE_SHARED_CLIP = (
     "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
     "text_encoders",
 )
+
+
+def link_or_copy_shared_clip(target_models_dir: Path, shared_h3_models_dir: Path) -> Path | None:
+    """Reuse qwen3vl_32b from H3 Video models dir via symlink/hardlink (saves 15.69 GB download)."""
+    clip_name = Path(H3_IMAGE_SHARED_CLIP[1]).name
+    dest = target_models_dir / "text_encoders" / clip_name
+    if dest.is_file() and dest.stat().st_size > 1_000_000:
+        return dest
+    src = shared_h3_models_dir / "text_encoders" / clip_name
+    if not (src.is_file() and src.stat().st_size > 1_000_000):
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(src, dest)
+    except OSError:
+        try:
+            os.link(src, dest)
+        except OSError:
+            shutil.copy2(src, dest)
+    return dest
 
 
 def build_h3_image_graph(

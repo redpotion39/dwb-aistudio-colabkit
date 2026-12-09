@@ -107,6 +107,15 @@ H3_X2_STREAM_WEIGHTS = [
 ]
 
 
+def detect_spark_sm(major: int, minor: int) -> str | None:
+    """Map CUDA compute capability to supported Spark-H3 SM target (RTX 30/40/L4/5090)."""
+    return {
+        (8, 6): "sm86",
+        (8, 9): "sm89",
+        (12, 0): "sm120",
+    }.get((int(major), int(minor)))
+
+
 def gpu_profile(name):
     gpu = name.strip().upper()
     if gpu in ("T4", "TESLA T4", "NVIDIA T4", "NVIDIA TESLA T4"):

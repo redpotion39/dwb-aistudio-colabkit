@@ -479,12 +479,15 @@ def image_health_fields() -> dict[str, Any]:
         "qwen_edit_loaded": edit_ready,
         "qwen_image_max_refs": 10,
         "qwen_image_resolutions": ["1K", "2K"],
+        "image_engines": ["qwen_image", "minimax_h3", "sakura_gguf"],
+        "vosr2_supported": True,
     }
 
 
 class ImageGenPayload(BaseModel):
     prompt: str = Field(min_length=1)
     negative_prompt: str = ""
+    engine: str = Field(default="qwen_image", pattern="^(qwen_image|minimax_h3|sakura_gguf)$")
     aspect_ratio: str = "9:16"
     resolution: str = "1K"
     width: int | None = None
@@ -498,6 +501,7 @@ class ImageEditPayload(BaseModel):
     prompt: str = Field(min_length=1)
     images_b64: list[str] = Field(min_length=1, max_length=10)
     negative_prompt: str = ""
+    engine: str = Field(default="qwen_image", pattern="^(qwen_image|minimax_h3|sakura_gguf)$")
     aspect_ratio: str | None = None
     resolution: str = "1K"
     width: int | None = None
@@ -509,6 +513,7 @@ class ImageEditPayload(BaseModel):
 
 class AsyncImageJobPayload(BaseModel):
     mode: str = Field(default="generate", pattern="^(generate|edit)$")
+    engine: str = Field(default="qwen_image", pattern="^(qwen_image|minimax_h3|sakura_gguf)$")
     prompt: str = Field(min_length=1)
     images_b64: list[str] = Field(default_factory=list, max_length=10)
     negative_prompt: str = ""
@@ -521,31 +526,57 @@ class AsyncImageJobPayload(BaseModel):
     seed: int | None = None
 
 
+class ImageUpscalePayload(BaseModel):
+    image_b64: str = Field(min_length=16)
+    engine: str = Field(default="vosr2", pattern="^(vosr2|fast_sr)$")
+    upscale: int = Field(default=2, ge=1, le=4)
+    color_alignment: str = Field(default="wavelet", pattern="^(wavelet|adain|none)$")
+    seed: int = 42
+
+
 def _execute_generate(body: ImageGenPayload) -> dict[str, Any]:
     w, h = resolve_dimensions(body.aspect_ratio, body.resolution, body.width, body.height)
     seed = int(body.seed) if body.seed is not None else random.randint(1, 2**31 - 1)
+    engine = str(body.engine or "qwen_image")
     with _gpu_guard():
         if _RELEASE_GPU_CB is not None:
-            _RELEASE_GPU_CB("qwen_image")
-        ensure_qwen_weights("t2i")
-        _ensure_comfy_running()
-        wf = build_qwen_t2i_graph(
-            body.prompt,
-            negative_prompt=body.negative_prompt,
-            width=w,
-            height=h,
-            steps=body.steps,
-            cfg=body.cfg,
-            seed=seed,
-            filename_prefix=f"qwen_t2i_{uuid.uuid4().hex[:8]}",
-        )
+            _RELEASE_GPU_CB(engine)
+        if engine == "minimax_h3":
+            import colab_h3_image
+            colab_h3_image.link_or_copy_shared_clip(_comfy_dir() / "models", _worker_root() / "dwbkit" / "ComfyUI" / "models")
+            _ensure_comfy_running()
+            wf = colab_h3_image.build_h3_image_graph(
+                body.prompt, width=w, height=h, steps=min(body.steps, 20), seed=seed,
+                filename_prefix=f"h3_t2i_{uuid.uuid4().hex[:8]}",
+            )
+        elif engine == "sakura_gguf":
+            import colab_image_extras
+            _ensure_comfy_running()
+            wf = colab_image_extras.build_sakura_gguf_graph(
+                body.prompt, negative_prompt=body.negative_prompt, width=w, height=h,
+                steps=min(body.steps, 20), cfg=min(body.cfg, 4.0), seed=seed,
+                filename_prefix=f"sakura_t2i_{uuid.uuid4().hex[:8]}",
+            )
+        else:
+            ensure_qwen_weights("t2i")
+            _ensure_comfy_running()
+            wf = build_qwen_t2i_graph(
+                body.prompt,
+                negative_prompt=body.negative_prompt,
+                width=w,
+                height=h,
+                steps=body.steps,
+                cfg=body.cfg,
+                seed=seed,
+                filename_prefix=f"qwen_t2i_{uuid.uuid4().hex[:8]}",
+            )
         png_bytes = _run_image_graph(wf)
     return {
         "image_png_b64": base64.b64encode(png_bytes).decode("ascii"),
         "width": w,
         "height": h,
         "seed": seed,
-        "engine": "qwen_image",
+        "engine": engine,
     }
 
 
@@ -557,24 +588,44 @@ def _execute_edit(body: ImageEditPayload) -> dict[str, Any]:
     elif body.aspect_ratio:
         w, h = resolve_dimensions(body.aspect_ratio, body.resolution)
     seed = int(body.seed) if body.seed is not None else random.randint(1, 2**31 - 1)
-    prefix = f"qwen_edit_{uuid.uuid4().hex[:8]}"
+    engine = str(body.engine or "qwen_image")
+    prefix = f"{engine}_edit_{uuid.uuid4().hex[:8]}"
     with _gpu_guard():
         if _RELEASE_GPU_CB is not None:
-            _RELEASE_GPU_CB("qwen_image")
-        ensure_qwen_weights("edit")
-        _ensure_comfy_running()
-        img_names = _pack_extra_refs(raw_imgs, _comfy_dir() / "input", prefix)
-        wf = build_qwen_edit_graph(
-            body.prompt,
-            img_names,
-            negative_prompt=body.negative_prompt,
-            width=w,
-            height=h,
-            steps=body.steps,
-            cfg=body.cfg,
-            seed=seed,
-            filename_prefix=prefix,
-        )
+            _RELEASE_GPU_CB(engine)
+        if engine == "minimax_h3":
+            import colab_h3_image
+            colab_h3_image.link_or_copy_shared_clip(_comfy_dir() / "models", _worker_root() / "dwbkit" / "ComfyUI" / "models")
+            _ensure_comfy_running()
+            img_names = _pack_extra_refs(raw_imgs, _comfy_dir() / "input", prefix)
+            wf = colab_h3_image.build_h3_image_graph(
+                body.prompt, ref_image_names=img_names, width=w or 1024, height=h or 1024,
+                steps=min(body.steps, 20), seed=seed, filename_prefix=prefix,
+            )
+        elif engine == "sakura_gguf":
+            import colab_image_extras
+            _ensure_comfy_running()
+            img_names = _pack_extra_refs(raw_imgs, _comfy_dir() / "input", prefix)
+            wf = colab_image_extras.build_sakura_gguf_graph(
+                body.prompt, negative_prompt=body.negative_prompt, ref_image_names=img_names,
+                width=w or 768, height=h or 1344, steps=min(body.steps, 20), cfg=min(body.cfg, 4.0),
+                seed=seed, filename_prefix=prefix,
+            )
+        else:
+            ensure_qwen_weights("edit")
+            _ensure_comfy_running()
+            img_names = _pack_extra_refs(raw_imgs, _comfy_dir() / "input", prefix)
+            wf = build_qwen_edit_graph(
+                body.prompt,
+                img_names,
+                negative_prompt=body.negative_prompt,
+                width=w,
+                height=h,
+                steps=body.steps,
+                cfg=body.cfg,
+                seed=seed,
+                filename_prefix=prefix,
+            )
         png_bytes = _run_image_graph(wf)
     return {
         "image_png_b64": base64.b64encode(png_bytes).decode("ascii"),
@@ -582,7 +633,31 @@ def _execute_edit(body: ImageEditPayload) -> dict[str, Any]:
         "height": h,
         "seed": seed,
         "num_refs": len(raw_imgs),
-        "engine": "qwen_image_edit",
+        "engine": f"{engine}_edit" if engine == "qwen_image" else engine,
+    }
+
+
+def _execute_upscale(body: ImageUpscalePayload) -> dict[str, Any]:
+    raw_img = _decode_b64_or_400(body.image_b64, "image_b64")
+    prefix = f"{body.engine}_up_{uuid.uuid4().hex[:8]}"
+    with _gpu_guard():
+        if _RELEASE_GPU_CB is not None:
+            _RELEASE_GPU_CB(body.engine)
+        import colab_image_extras
+        _ensure_comfy_running()
+        in_dir = _comfy_dir() / "input"
+        in_dir.mkdir(parents=True, exist_ok=True)
+        in_name = f"{prefix}_in.png"
+        (in_dir / in_name).write_bytes(raw_img)
+        wf = colab_image_extras.build_vosr2_upscale_graph(
+            in_name, upscale=body.upscale, color_alignment=body.color_alignment,
+            seed=body.seed, filename_prefix=prefix,
+        )
+        png_bytes = _run_image_graph(wf)
+    return {
+        "image_png_b64": base64.b64encode(png_bytes).decode("ascii"),
+        "upscale": body.upscale,
+        "engine": body.engine,
     }
 
 
@@ -626,14 +701,14 @@ def build_image_router(verify_token, release_gpu_cb=None, gpu_lock=None) -> APIR
                 if body.mode == "edit":
                     res = _execute_edit(ImageEditPayload(
                         prompt=body.prompt, images_b64=body.images_b64, negative_prompt=body.negative_prompt,
-                        aspect_ratio=body.aspect_ratio, resolution=body.resolution, width=body.width,
-                        height=body.height, steps=body.steps, cfg=body.cfg, seed=body.seed,
+                        engine=body.engine, aspect_ratio=body.aspect_ratio, resolution=body.resolution,
+                        width=body.width, height=body.height, steps=body.steps, cfg=body.cfg, seed=body.seed,
                     ))
                 else:
                     res = _execute_generate(ImageGenPayload(
-                        prompt=body.prompt, negative_prompt=body.negative_prompt, aspect_ratio=body.aspect_ratio,
-                        resolution=body.resolution, width=body.width, height=body.height, steps=body.steps,
-                        cfg=body.cfg, seed=body.seed,
+                        prompt=body.prompt, negative_prompt=body.negative_prompt, engine=body.engine,
+                        aspect_ratio=body.aspect_ratio, resolution=body.resolution, width=body.width,
+                        height=body.height, steps=body.steps, cfg=body.cfg, seed=body.seed,
                     ))
                 with _IMAGE_JOBS_LOCK:
                     _IMAGE_JOBS[jid].update(status="done", result=res)
@@ -643,6 +718,10 @@ def build_image_router(verify_token, release_gpu_cb=None, gpu_lock=None) -> APIR
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"job_id": jid, "status": "queued"}
+
+    @router.post("/v1/jobs/image/upscale", dependencies=[Depends(verify_token)])
+    def upscale_image_endpoint(body: ImageUpscalePayload):
+        return _execute_upscale(body)
 
     @router.get("/v1/jobs/image/{job_id}", dependencies=[Depends(verify_token)])
     def get_image_job(job_id: str):

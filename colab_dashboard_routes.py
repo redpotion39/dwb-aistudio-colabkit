@@ -465,11 +465,24 @@ def build_dashboard_router(
         pack_busy = any(p["status"] == "downloading" for p in packs_out)
         worker_busy = (h3_phase not in ("ready", "idle", "")) or (ls_phase not in ("ready", "idle", "")) or pack_busy or any_job_active
 
+        active_slot = "idle"
+        if h3_phase not in ("ready", "idle", ""):
+            active_slot = "h3_video"
+        elif ls_phase not in ("ready", "idle", ""):
+            active_slot = "lipsync"
+        else:
+            running_job = next((j for j in queue_jobs if str(j.get("status") or "") in ("running", "rendering")), None)
+            if running_job:
+                active_slot = str(running_job.get("kind") or "worker").lower()
+            elif vram_used > 1024:
+                active_slot = "loaded_model"
+
         hf_user = _HF_USER_CACHE["user"] if tok and _HF_USER_CACHE["token"] == tok else ""
         return {
             "gpu": gpu,
             "vram_used_mb": vram_used,
             "vram_total_mb": vram_total,
+            "active_vram_slot": active_slot,
             "disk_free_gb": round(du.free / (1024**3), 2),
             "disk_total_gb": round(du.total / (1024**3), 2),
             "hf_token_set": bool(tok),
@@ -487,6 +500,22 @@ def build_dashboard_router(
             "worker_live": worker_live,
             "packs": packs_out,
         }
+
+    @router.get("/v1/dashboard/logs", dependencies=[Depends(verify_token)])
+    def dashboard_logs(tail: int = 120):
+        from model_paths_shared import redact_secrets
+
+        root = _worker_root()
+        lines: list[str] = []
+        for cand in (root / "bootstrap.log", root / "dwbkit" / "comfy.log", root / "tela.log"):
+            if cand.is_file():
+                try:
+                    raw_lines = cand.read_text(encoding="utf-8", errors="replace").splitlines()[-max(10, min(500, tail)):]
+                    lines.append(f"=== {cand.name} ===")
+                    lines.extend(redact_secrets(ln) for ln in raw_lines)
+                except OSError:
+                    pass
+        return {"lines": lines}
 
     @router.post("/v1/dashboard/hf-token", dependencies=[Depends(verify_token)])
     def save_hf_token(body: HFTokenBody):

@@ -59,6 +59,43 @@ class TestSilentFastAnd9AStudioRecipes(unittest.TestCase):
         self.assertEqual(wf["4"]["class_type"], "MiniMaxH3ImageConditioning")
         self.assertEqual(wf["4"]["inputs"]["images.image_1"], ["ref_1", 0])
 
+    def test_sakura_gguf_and_vosr2_graphs(self):
+        import colab_image_extras
+
+        wf_t2i = colab_image_extras.build_sakura_gguf_graph("Editorial café", steps=6)
+        self.assertEqual(wf_t2i["1"]["class_type"], "UnetLoaderGGUFAdvanced")
+        self.assertEqual(wf_t2i["2"]["class_type"], "CLIPLoaderGGUF")
+        self.assertEqual(wf_t2i["8"]["inputs"]["steps"], 6)
+
+        wf_edit = colab_image_extras.build_sakura_gguf_graph("Change jacket", ref_image_names=["a.png"])
+        self.assertEqual(wf_edit["5"]["class_type"], "TextEncodeQwenImageEditPlus")
+
+        wf_up = colab_image_extras.build_vosr2_upscale_graph("frame.png", upscale=2, color_alignment="wavelet")
+        self.assertEqual(wf_up["2"]["class_type"], "VOSR2ModelLoader")
+        self.assertEqual(wf_up["3"]["class_type"], "VOSR2Upscale")
+        self.assertEqual(wf_up["3"]["inputs"]["tile_size"], 512)
+
+    def test_spark_sm_detection_shared_yaml_and_log_redaction(self):
+        import tempfile
+        from pathlib import Path
+        import model_paths_shared
+
+        self.assertEqual(live_recipe.detect_spark_sm(8, 9), "sm89")
+        self.assertEqual(live_recipe.detect_spark_sm(12, 0), "sm120")
+        self.assertIsNone(live_recipe.detect_spark_sm(7, 5))
+
+        redacted = model_paths_shared.redact_secrets("Authorization: Bearer supersecret12345 hf_abcdefghijklm12345")
+        self.assertNotIn("supersecret12345", redacted)
+        self.assertNotIn("hf_abcdefghijklm12345", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            yp = model_paths_shared.write_shared_model_paths_yaml(Path(tmp))
+            txt = yp.read_text(encoding="utf-8")
+            self.assertIn("vdolab_h3:", txt)
+            self.assertIn("vdolab_qwen:", txt)
+            self.assertIn("vosr2: vosr2", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

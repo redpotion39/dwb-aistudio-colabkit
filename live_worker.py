@@ -303,6 +303,12 @@ def setup(report, recipe):
     log = COMFY.parent/"comfy.log"
     listen_host = os.environ.get("COMFY_HOST", os.environ.get("WORKER_HOST", "127.0.0.1"))
     command = [py_exec, str(COMFY / "main.py"), "--listen", listen_host, "--port", "8188", "--disable-auto-launch"]
+    try:
+        from model_paths_shared import write_shared_model_paths_yaml
+        shared_yaml = write_shared_model_paths_yaml(WORKER_ROOT)
+        command.extend(["--extra-model-paths-config", str(shared_yaml)])
+    except Exception:
+        pass
     if recipe == T4_RECIPE:
         command.extend(["--disable-pinned-memory", "--fp16-intermediates", "--disable-api-nodes",
                         "--reserve-vram", "0.9", "--fast-disk"])

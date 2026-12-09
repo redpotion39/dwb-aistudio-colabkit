@@ -113,6 +113,8 @@ def h3_health_fields() -> dict:
             "redcraft_redmix_8-7plus1-v1",
             "redcraft_redmix_8-draft544-v1",
             "redcraft_redmix_8-finish1088-v1",
+            "pi-h3-dwd-v1",
+            "h3-x2-stream-v1",
             "relay_vsr_2x",
         ]
         try:
@@ -188,6 +190,8 @@ def _worker_loop() -> None:
                 live_recipe.SEVEN_PLUS_ONE_RECIPE,
                 live_recipe.DRAFT_544_RECIPE,
                 live_recipe.FINISH_1088_RECIPE,
+                live_recipe.PI_H3_DWD_RECIPE,
+                live_recipe.H3_X2_STREAM_RECIPE,
                 relay.RECIPE,
             )
             if not is_ltx and recipe not in supported:
@@ -198,6 +202,8 @@ def _worker_loop() -> None:
                 live_recipe.SEVEN_PLUS_ONE_RECIPE: "RedCraft H3 · 7+1 1080p",
                 live_recipe.DRAFT_544_RECIPE: "RedCraft H3 · Draft 544p (Save Latent / Longtake)",
                 live_recipe.FINISH_1088_RECIPE: "RedCraft H3 · Finish 1088p (2K Refiner)",
+                live_recipe.PI_H3_DWD_RECIPE: "pi-H3 2-Step DWD (Fast Draft)",
+                live_recipe.H3_X2_STREAM_RECIPE: "MiniMax H3 · X2 Stream 1088p",
                 live_recipe.RECIPE: "RedCraft H3",
                 "ltx25-msr-fast-v1": "LTX-2.5 MSR Fast",
                 "ltx25-msr-hq-v1": "LTX-2.5 MSR HQ",

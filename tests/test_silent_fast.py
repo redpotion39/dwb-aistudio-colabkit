@@ -33,8 +33,17 @@ class TestSilentFastAnd9AStudioRecipes(unittest.TestCase):
         graph = live_recipe.make_graph(self._sample_raw(ai_audio=False), 42, "d" * 32, recipe=live_recipe.PI_H3_DWD_RECIPE)
         self.assertEqual(graph["pi_adapter"]["class_type"], "Load LakonLab Adapter")
         self.assertEqual(graph["schedule"]["class_type"], "pi-Flow Scheduler")
+        self.assertEqual(graph["schedule"]["inputs"]["min_raw_t"], 0.0)
         self.assertEqual(graph["frames"]["class_type"], "DWD Decode")
         self.assertNotIn("audio_vae", graph)
+
+    def test_unified_notebook_whitelists_new_recipes(self):
+        import unified_notebook
+
+        self.assertIn("PI_H3_DWD_RECIPE", unified_notebook.H3_ROUTES_CODE)
+        self.assertIn("H3_X2_STREAM_RECIPE", unified_notebook.H3_ROUTES_CODE)
+        self.assertIn("pi-h3-dwd-v1", unified_notebook.H3_ROUTES_CODE)
+        self.assertIn("h3-x2-stream-v1", unified_notebook.H3_ROUTES_CODE)
 
     def test_h3_x2_stream_recipe_uses_x2_vae_and_stream_save(self):
         graph = live_recipe.make_graph(self._sample_raw(ai_audio=False), 42, "e" * 32, recipe=live_recipe.H3_X2_STREAM_RECIPE)

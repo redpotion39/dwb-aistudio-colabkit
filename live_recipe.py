@@ -328,7 +328,7 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
     noise = add("noise", "RandomNoise", noise_seed=seed)
     sampler = add("sampler", "KSamplerSelect", sampler_name="euler")
     if recipe == PI_H3_DWD_RECIPE:
-        sigmas = add("schedule", "pi-Flow Scheduler", model=shifted, steps=2, max_raw_t=0.93, final_step_size_scale=0.6)
+        sigmas = add("schedule", "pi-Flow Scheduler", model=shifted, steps=2, min_raw_t=0.0, max_raw_t=0.93, final_step_size_scale=0.6)
     elif recipe == H3_X2_STREAM_RECIPE:
         steps = max(3, min(8, int(raw.get("steps") or 4)))
         sigmas = add("schedule", "BasicScheduler", model=shifted, scheduler="simple", steps=steps, denoise=1.0)

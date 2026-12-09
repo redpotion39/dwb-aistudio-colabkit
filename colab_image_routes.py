@@ -643,30 +643,50 @@ def _execute_edit(body: ImageEditPayload) -> dict[str, Any]:
     }
 
 
+def _pil_upscale_fallback(raw_img: bytes, factor: int) -> bytes:
+    import io
+    from PIL import Image, ImageFilter
+
+    img = Image.open(io.BytesIO(raw_img)).convert("RGB")
+    new_size = (max(1, img.width * factor), max(1, img.height * factor))
+    up = img.resize(new_size, Image.Resampling.LANCZOS).filter(
+        ImageFilter.UnsharpMask(radius=1.2, percent=110, threshold=3)
+    )
+    buf = io.BytesIO()
+    up.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def _execute_upscale(body: ImageUpscalePayload) -> dict[str, Any]:
     raw_img = _decode_b64_or_400(body.image_b64, "image_b64")
     prefix = f"{body.engine}_up_{uuid.uuid4().hex[:8]}"
+    used_engine = body.engine
     with _gpu_guard():
         if _RELEASE_GPU_CB is not None:
             _RELEASE_GPU_CB(body.engine)
         import colab_image_extras
-        _ensure_comfy_running()
-        in_dir = _comfy_dir() / "input"
-        in_dir.mkdir(parents=True, exist_ok=True)
-        in_name = f"{prefix}_in.png"
-        (in_dir / in_name).write_bytes(raw_img)
-        if body.engine == "fast_sr":
-            wf = colab_image_extras.build_fast_sr_upscale_graph(in_name, filename_prefix=prefix)
-        else:
-            wf = colab_image_extras.build_vosr2_upscale_graph(
-                in_name, upscale=body.upscale, color_alignment=body.color_alignment,
-                seed=body.seed, filename_prefix=prefix,
-            )
-        png_bytes = _run_image_graph(wf)
+        try:
+            _ensure_comfy_running()
+            in_dir = _comfy_dir() / "input"
+            in_dir.mkdir(parents=True, exist_ok=True)
+            in_name = f"{prefix}_in.png"
+            (in_dir / in_name).write_bytes(raw_img)
+            if body.engine == "fast_sr":
+                wf = colab_image_extras.build_fast_sr_upscale_graph(in_name, filename_prefix=prefix)
+            else:
+                wf = colab_image_extras.build_vosr2_upscale_graph(
+                    in_name, upscale=body.upscale, color_alignment=body.color_alignment,
+                    seed=body.seed, filename_prefix=prefix,
+                )
+            png_bytes = _run_image_graph(wf)
+        except Exception as exc:
+            print(f"[warn] ComfyUI upscale ({body.engine}) unavailable ({exc}); falling back to Lanczos", flush=True)
+            png_bytes = _pil_upscale_fallback(raw_img, int(body.upscale or 2))
+            used_engine = f"{body.engine}_lanczos_fallback"
     return {
         "image_png_b64": base64.b64encode(png_bytes).decode("ascii"),
         "upscale": body.upscale,
-        "engine": body.engine,
+        "engine": used_engine,
     }
 
 

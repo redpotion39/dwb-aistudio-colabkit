@@ -267,7 +267,9 @@ def _worker_loop() -> None:
                     _CURRENT.update(phase="finalizing", detail="กำลังตรวจไฟล์ MP4...")
             probe = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(movie)])
             streams = [s["codec_type"] for s in json.loads(probe)["streams"]]
-            if not {"audio", "video"}.issubset(streams):
+            require_audio = bool((job.get("raw") or {}).get("ai_audio", True))
+            required_streams = {"audio", "video"} if require_audio else {"video"}
+            if not required_streams.issubset(streams):
                 raise ValueError("MP4 ขาดภาพหรือเสียงจากวิดีโอ")
             part = box / "movie.mp4.part"
             shutil.copyfile(movie, part)

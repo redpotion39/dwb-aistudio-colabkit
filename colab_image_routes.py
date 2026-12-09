@@ -412,6 +412,12 @@ def _ensure_comfy_running() -> None:
     listen_host = os.environ.get("COMFY_HOST", os.environ.get("WORKER_HOST", "127.0.0.1"))
     log_path = comfy.parent / "comfy_qwen.log"
     cmd = [py_exec, str(comfy / "main.py"), "--listen", listen_host, "--port", "8188", "--disable-auto-launch"]
+    try:
+        from model_paths_shared import write_shared_model_paths_yaml
+        shared_yaml = write_shared_model_paths_yaml(_worker_root())
+        cmd.extend(["--extra-model-paths-config", str(shared_yaml)])
+    except Exception:
+        pass
     with log_path.open("wb") as lf:
         _COMFY_PROC = subprocess.Popen(cmd, cwd=str(comfy), stdout=lf, stderr=subprocess.STDOUT)
     for _ in range(90):
@@ -649,10 +655,13 @@ def _execute_upscale(body: ImageUpscalePayload) -> dict[str, Any]:
         in_dir.mkdir(parents=True, exist_ok=True)
         in_name = f"{prefix}_in.png"
         (in_dir / in_name).write_bytes(raw_img)
-        wf = colab_image_extras.build_vosr2_upscale_graph(
-            in_name, upscale=body.upscale, color_alignment=body.color_alignment,
-            seed=body.seed, filename_prefix=prefix,
-        )
+        if body.engine == "fast_sr":
+            wf = colab_image_extras.build_fast_sr_upscale_graph(in_name, filename_prefix=prefix)
+        else:
+            wf = colab_image_extras.build_vosr2_upscale_graph(
+                in_name, upscale=body.upscale, color_alignment=body.color_alignment,
+                seed=body.seed, filename_prefix=prefix,
+            )
         png_bytes = _run_image_graph(wf)
     return {
         "image_png_b64": base64.b64encode(png_bytes).decode("ascii"),

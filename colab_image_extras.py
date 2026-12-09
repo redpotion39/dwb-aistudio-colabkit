@@ -144,3 +144,18 @@ def build_vosr2_upscale_graph(
         },
         "4": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": filename_prefix}},
     }
+
+
+def build_fast_sr_upscale_graph(
+    image_name: str,
+    *,
+    model_name: str = "4x-ClearRealityV1.pth",
+    filename_prefix: str = "fast_sr_up",
+) -> dict[str, Any]:
+    """Build a zero-flicker Fast SR (spandrel/ESRGAN) ComfyUI upscale graph."""
+    return {
+        "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "2": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": model_name}},
+        "3": {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["2", 0], "image": ["1", 0]}},
+        "4": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": filename_prefix}},
+    }

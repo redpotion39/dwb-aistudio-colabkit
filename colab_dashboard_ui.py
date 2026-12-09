@@ -385,6 +385,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
   }
+.ab-wrap { position: relative; display: inline-block; max-width: 100%; max-height: 70vh; overflow: hidden; user-select: none; }
+.ab-wrap img, .ab-wrap video { display: block; max-width: 100%; max-height: 70vh; object-fit: contain; }
+.ab-over { position: absolute; inset: 0; overflow: hidden; clip-path: inset(0 50% 0 0); pointer-events: none; }
+.ab-line { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: var(--cyan); pointer-events: none; }
+.ab-controls { display: flex; align-items: center; gap: 10px; width: 100%; margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -454,6 +459,7 @@ DASHBOARD_HTML = r"""<!doctype html>
           <span id="topGpuName" class="mono" style="font-weight:600;">GPU</span>
           <div class="vram-mini"><div id="topVramBar" class="vram-mini-fill" style="width:0%"></div></div>
           <span id="topVramText" class="mono muted">0 / 0 GB</span>
+          <span id="topVramSlot" class="pill pill-muted mono" style="font-size:10px;padding:1px 6px;">idle</span>
         </div>
 
         <div class="tele-chip" id="topJobChip">
@@ -585,10 +591,12 @@ DASHBOARD_HTML = r"""<!doctype html>
           <button class="engine-pill active" data-eng="tts" onclick="selectStudioEngine('tts')">VoiceStudio TTS</button>
           <button class="engine-pill" data-eng="bgm" onclick="selectStudioEngine('bgm')">BGM ACE-Step 1.5</button>
           <button class="engine-pill" data-eng="sfx" onclick="selectStudioEngine('sfx')">SFX TangoFlux</button>
-          <button class="engine-pill" data-eng="image" onclick="selectStudioEngine('image')">Qwen Image / Edit</button>
+          <button class="engine-pill" data-eng="image" onclick="selectStudioEngine('image')">Image Studio (Qwen / H3 / Sakura)</button>
+          <button class="engine-pill" data-eng="img_upscale" onclick="selectStudioEngine('img_upscale')">Image Upscale (VOSR2 / Fast SR)</button>
+          <button class="engine-pill" data-eng="h3" onclick="selectStudioEngine('h3')">MiniMax H3 Video (pi-H3 / X2)</button>
           <button class="engine-pill" data-eng="tela" onclick="selectStudioEngine('tela')">Tela INT4 Video</button>
           <button class="engine-pill" data-eng="lipsync" onclick="selectStudioEngine('lipsync')">LatentSync v1.6 Lip-Sync</button>
-          <button class="engine-pill" data-eng="rife" onclick="selectStudioEngine('rife')">RIFE 30/60fps</button>
+          <button class="engine-pill" data-eng="rife" onclick="selectStudioEngine('rife')">RIFE 30/60fps (NVENC)</button>
         </div>
 
         <div class="studio-layout">
@@ -597,6 +605,7 @@ DASHBOARD_HTML = r"""<!doctype html>
               <h2 id="studioFormTitle" class="card-title">VoiceStudio TTS</h2>
               <span id="studioEndpointBadge" class="pill pill-info">POST /v1/tts</span>
             </div>
+            <div id="studioDescBox" class="muted" style="font-size:12.5px;margin-bottom:12px;padding:8px 10px;border-radius:8px;background:rgba(148,163,184,0.08);line-height:1.5;"></div>
             <form id="studioForm" onsubmit="runStudioJob(event)">
               <div id="studioFields"></div>
               <div style="display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap;">
@@ -706,6 +715,17 @@ DASHBOARD_HTML = r"""<!doctype html>
           </div>
           <div id="packsGrid" class="grid-3"></div>
         </div>
+
+        <div class="card" style="margin-top:14px;">
+          <div class="card-hd">
+            <div>
+              <h2 class="card-title">Diagnostic Logs (Auto-Redacted)</h2>
+              <div class="muted" style="font-size:12px;">ไว้ตรวจสอบ Log สดของ Worker / ComfyUI / Tela โดยระบบจะซ่อน Bearer, hf_ และ API Token ให้อัตโนมัติ</div>
+            </div>
+            <button class="btn btn-sm btn-cyan" onclick="loadRedactedLogs()">โหลด Log ล่าสุด</button>
+          </div>
+          <pre id="diagLogsPre" class="mono muted" style="max-height:260px;overflow:auto;font-size:11.5px;background:rgba(0,0,0,0.28);padding:10px;border-radius:8px;white-space:pre-wrap;">กดปุ่ม "โหลด Log ล่าสุด" เพื่อดึง log ที่กรอง secret แล้ว</pre>
+        </div>
       </section>
     </main>
   </div>
@@ -720,6 +740,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div id="lbMeta" class="muted mono" style="font-size:12px;"></div>
       </div>
       <div style="display:flex;gap:6px;align-items:center;">
+        <select id="lbCompareSel" class="input mono" style="font-size:11px;padding:3px 6px;max-width:190px;display:none;" onchange="renderLightbox()" title="Compare Before/After Split Slider"></select>
         <button class="btn btn-sm btn-ghost" onclick="stepLightbox(-1)" title="Previous (Left Arrow)">&larr;</button>
         <button class="btn btn-sm btn-ghost" onclick="stepLightbox(1)" title="Next (Right Arrow)">&rarr;</button>
         <button class="btn btn-sm btn-ghost" onclick="closeLightbox()" title="Close (Esc)">&times;</button>
@@ -1016,6 +1037,8 @@ function renderAll() {
 
   document.getElementById("topGpuName").textContent = (st.gpu || "GPU").replace(/^NVIDIA\s+/i, "");
   document.getElementById("topVramText").textContent = `${usedGb.toFixed(1)} / ${totGb.toFixed(1)} GB (${vPct}%)`;
+  const slotEl = document.getElementById("topVramSlot");
+  if (slotEl) slotEl.textContent = st.active_vram_slot || "idle";
   const topBar = document.getElementById("topVramBar");
   topBar.style.width = vPct + "%";
   topBar.style.background = vColor;
@@ -1214,6 +1237,8 @@ function openLightboxByRel(rel) {
   }
   if (idx < 0) return;
   STATE.lbIndex = idx;
+  const cmpSel = document.getElementById("lbCompareSel");
+  if (cmpSel) cmpSel.value = "";
   renderLightbox();
   document.getElementById("lightbox").classList.remove("hidden");
 }
@@ -1230,6 +1255,35 @@ function renderLightbox() {
   document.getElementById("lbMeta").textContent = `${item.group} · ${item.ext.toUpperCase()} · ${item.size_mb} MB · (${STATE.lbIndex + 1}/${pool.length})`;
 
   const body = document.getElementById("lbBody");
+  const cmpSel = document.getElementById("lbCompareSel");
+  const prevCmp = cmpSel ? cmpSel.value : "";
+  if (cmpSel && (kind === "image" || kind === "video")) {
+    const peers = STATE.outputs.filter(x => x.rel !== item.rel && mediaKind(x.ext) === kind);
+    if (peers.length) {
+      cmpSel.style.display = "";
+      cmpSel.innerHTML = `<option value="">Compare A/B...</option>` + peers.map(p => `<option value="${esc(p.rel)}"${p.rel === prevCmp ? " selected" : ""}>vs ${esc(p.name)}</option>`).join("");
+    } else {
+      cmpSel.style.display = "none";
+      cmpSel.value = "";
+    }
+  } else if (cmpSel) {
+    cmpSel.style.display = "none";
+    cmpSel.value = "";
+  }
+
+  const cmpRel = cmpSel && cmpSel.style.display !== "none" ? cmpSel.value : "";
+  if (cmpRel && (kind === "image" || kind === "video")) {
+    const cmpUrl = mediaUrl("/v1/dashboard/outputs/preview", cmpRel);
+    const tag = kind === "video" ? `<video id="abVidB" muted playsinline loop src="${esc(cmpUrl)}"></video>` : `<img src="${esc(cmpUrl)}" alt="B" />`;
+    const tagA = kind === "video" ? `<video id="abVidA" muted playsinline loop src="${esc(prevUrl)}"></video>` : `<img src="${esc(prevUrl)}" alt="A" />`;
+    const playBtn = kind === "video" ? `<button class="btn btn-sm btn-cyan" onclick="toggleAbPlay()">Play/Pause Sync</button>` : "";
+    body.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;width:100%;">
+      <div class="ab-wrap">${tag}<div id="abOver" class="ab-over">${tagA}</div><div id="abLine" class="ab-line"></div></div>
+      <div class="ab-controls">${playBtn}<span class="mono muted" style="font-size:11px;">A</span><input type="range" min="0" max="100" value="50" style="flex:1;" oninput="setAbSplit(this.value)" /><span class="mono muted" style="font-size:11px;">B</span></div>
+    </div>`;
+    return;
+  }
+
   if (kind === "image") {
     body.innerHTML = `<img src="${esc(prevUrl)}" alt="${esc(item.name)}" />`;
   } else if (kind === "video") {
@@ -1238,6 +1292,35 @@ function renderLightbox() {
     body.innerHTML = `<div style="text-align:center;width:100%;padding:24px;"><div class="pill pill-purple" style="margin-bottom:14px;">${esc(item.ext.toUpperCase())} AUDIO PREVIEW</div><br/><audio controls autoplay src="${esc(prevUrl)}"></audio></div>`;
   } else {
     body.innerHTML = `<div class="muted">Preview not supported for .${esc(item.ext)}</div>`;
+  }
+}
+
+function setAbSplit(val) {
+  const pct = Math.max(0, Math.min(100, Number(val) || 50));
+  const ov = document.getElementById("abOver");
+  const ln = document.getElementById("abLine");
+  if (ov) ov.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+  if (ln) ln.style.left = pct + "%";
+}
+
+function toggleAbPlay() {
+  const a = document.getElementById("abVidA");
+  const b = document.getElementById("abVidB");
+  if (!a || !b) return;
+  if (a.paused) { b.currentTime = a.currentTime; a.play(); b.play(); }
+  else { a.pause(); b.pause(); }
+}
+
+async function loadRedactedLogs() {
+  const pre = document.getElementById("diagLogsPre");
+  if (!pre) return;
+  pre.textContent = "Loading redacted logs...";
+  try {
+    const res = await apiFetch("/v1/dashboard/logs?tail=120");
+    const data = await res.json();
+    pre.textContent = (data.lines && data.lines.length) ? data.lines.join("\n") : "(ยังไม่มีไฟล์ log ใน worker)";
+  } catch (err) {
+    pre.textContent = "Failed to load logs: " + err.message;
   }
 }
 
@@ -1363,16 +1446,20 @@ function outputOptionsHtml(kind, selectedRel) {
 function renderStudioForm() {
   const e = STATE.studioEngine;
   const titleMap = {
-    tts: ["VoiceStudio TTS", "POST /v1/tts"],
-    bgm: ["BGM ACE-Step 1.5", "POST /v1/jobs/bgm"],
-    sfx: ["SFX TangoFlux / MMAudio", "POST /v1/jobs/sfx"],
-    image: ["Qwen Image / Edit (1K/2K)", "POST /v1/jobs/image"],
-    tela: ["Tela INT4 AnyFlow2 Video", "POST /v1/tela/jobs"],
-    lipsync: ["LatentSync v1.6 Lip-Sync (512px)", "POST /v1/lipsync"],
-    rife: ["RIFE v4.26 FPS Upscale", "POST /v1/jobs/rife"]
+    tts: ["VoiceStudio TTS", "POST /v1/tts", "สร้างเสียงพากย์ภาษาไทย/อังกฤษ (VoiceStudio ไว / VoxCPM2 48kHz / Edge TTS) สำหรับนำไปพากย์ทับหรือต่อเข้า Lip-Sync"],
+    bgm: ["BGM ACE-Step 1.5", "POST /v1/jobs/bgm", "แต่งเพลงพื้นหลัง (BGM) จาก Prompt และ BPM โดยไม่มีลิขสิทธิ์ เหมาะสำหรับรองพื้นคลิปสั้นและมินิดราม่า"],
+    sfx: ["SFX TangoFlux / MMAudio", "POST /v1/jobs/sfx", "สร้างเสียงประกอบฉาก (SFX / Ambience) เช่น เสียงแก้วกาแฟ เสียงฝน หรือบรรยากาศร้าน"],
+    image: ["Image Studio / Multi-Ref Edit", "POST /v1/jobs/image", "สร้างภาพ Keyframe หรือแก้ไขภาพอ้างอิง เลือกได้ 3 Engine: Qwen FP8 (มาตรฐาน), MiniMax-H3-Image W4A8 (คมถึง 16MP แชร์ Encoder 15.7GB กับวิดีโอ), หรือ Sakura 2.1 GGUF (4-8 steps เร็ว 3×)"],
+    img_upscale: ["Image Upscale (VOSR 2.0 / Fast SR)", "POST /v1/jobs/image/upscale", "ขยายความละเอียดภาพนิ่ง: VOSR 2.0 (1-step Generative เติมผิว/ผม/ตัวอักษรโดยไม่ต้องเขียน Prompt พร้อม Wavelet กันสีเพี้ยน) หรือ Fast SR (4x-ClearRealityV1 9MB ไว คงหน้าคนเดิม 100%)"],
+    h3: ["MiniMax H3 Video (ComfyUI)", "POST /v1/h3/jobs", "สร้างวิดีโอ I2V/FL2VA ด้วย MiniMax H3: เลือก pi-H3 2-Step DWD (Draft เร็วสุด ข้าม Video VAE), H3 X2 Stream (1-Pass 1088p INT8 + NVENC), หรือ RedCraft 8-Step และเปิด Silent Fast เพื่อตัด Audio VAE 605MB เมื่อจะพากย์ทับทีหลัง"],
+    tela: ["Tela INT4 AnyFlow2 Video", "POST /v1/tela/jobs", "เอนจิน C++20/CUDA สำหรับเจนวิดีโอ H3 INT4 ความเร็วสูง (รองรับ Seamless Loop FL2VA สำหรับฉากวนลูป)"],
+    lipsync: ["LatentSync v1.6 Lip-Sync (512px)", "POST /v1/lipsync", "ขยับปากตัวละครในวิดีโอให้ตรงกับไฟล์เสียงพากย์ใหม่ (LatentSync v1.6 512px คมชัด หรือ MuseTalk v1.5 เร็ว)"],
+    rife: ["RIFE v4.26 FPS Upscale (NVENC)", "POST /v1/jobs/rife", "เพิ่มเฟรมเรตวิดีโอเป็น 30/48/60 fps ให้ภาพลื่นไหล พร้อมเข้ารหัส GPU h264_nvenc อัตโนมัติ (fallback libx264 บน A100/H100/CPU)"]
   };
   document.getElementById("studioFormTitle").textContent = titleMap[e][0];
   document.getElementById("studioEndpointBadge").textContent = titleMap[e][1];
+  const descEl = document.getElementById("studioDescBox");
+  if (descEl) descEl.textContent = titleMap[e][2] || "";
 
   const box = document.getElementById("studioFields");
   if (e === "tts") {
@@ -1405,8 +1492,16 @@ function renderStudioForm() {
     box.innerHTML = `
       <div class="field"><label>Prompt</label><textarea id="f_prompt" class="textarea" required>Cinematic editorial 35mm portrait of a stylish woman in a cream trench coat in Paris, golden morning light</textarea></div>
       <div class="form-row">
+        <div class="field"><label>Image Engine</label><select id="f_img_eng" class="select">
+          <option value="qwen_image">Qwen-Image FP8 (24 steps · มาตรฐาน)</option>
+          <option value="minimax_h3">MiniMax-H3-Image W4A8 (6 steps · 16MP แชร์ Encoder)</option>
+          <option value="sakura_gguf">Sakura Qwen 2.1 Turbo GGUF (4-8 steps · เร็ว 3×)</option>
+        </select></div>
         <div class="field"><label>Mode</label><select id="f_img_mode" class="select"><option value="generate">Text-to-Image (generate)</option><option value="edit" ${STATE.studioPreselect.image ? "selected" : ""}>Image Edit (with Ref)</option></select></div>
+      </div>
+      <div class="form-row">
         <div class="field"><label>Aspect &amp; Resolution</label><div style="display:flex;gap:6px;"><select id="f_ar" class="select"><option value="9:16">9:16</option><option value="16:9">16:9</option><option value="1:1">1:1</option></select><select id="f_res" class="select"><option value="1K">1K</option><option value="2K">2K</option></select></div></div>
+        <div class="field"><label>Steps (6=H3/Sakura, 24=Qwen)</label><input id="f_img_steps" class="input mono" type="number" min="4" max="50" value="8" /></div>
       </div>
       <div class="field"><label>Reference Image (Optional for Edit)</label>
         <div class="picker-box">
@@ -1414,6 +1509,46 @@ function renderStudioForm() {
           <input id="f_file_img" type="file" accept="image/*" class="input" />
         </div>
       </div>`;
+  } else if (e === "img_upscale") {
+    box.innerHTML = `
+      <div class="field"><label>Source Image (.png / .jpg)</label>
+        <div class="picker-box">
+          <select id="f_pick_img" class="select">${outputOptionsHtml("image", STATE.studioPreselect.image)}</select>
+          <input id="f_file_img" type="file" accept="image/*" class="input" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Upscaler Engine</label><select id="f_up_eng" class="select">
+          <option value="vosr2">VOSR 2.0 (1-Step AI เติมผิว/ผม/ตัวอักษร ไม่ต้องเขียน Prompt)</option>
+          <option value="fast_sr">Fast SR (4x-ClearRealityV1 9MB · ไวมาก คงหน้า 100%)</option>
+        </select></div>
+        <div class="field"><label>Scale &amp; Color Alignment</label><div style="display:flex;gap:6px;">
+          <select id="f_up_scale" class="select"><option value="2" selected>2×</option><option value="4">4×</option></select>
+          <select id="f_up_color" class="select"><option value="wavelet" selected>Wavelet (แนะนำ)</option><option value="adain">AdaIN</option><option value="none">None</option></select>
+        </div></div>
+      </div>`;
+  } else if (e === "h3") {
+    box.innerHTML = `
+      <div class="field"><label>Video Prompt</label><textarea id="f_prompt" class="textarea" required>Cinematic medium close-up, soft natural lighting, gentle camera push-in, calm breathing and natural blink</textarea></div>
+      <div class="form-row">
+        <div class="field"><label>Recipe / Engine</label><select id="f_h3_recipe" class="select">
+          <option value="pi-h3-dwd-v1">pi-H3 2-Step DWD (Draft เร็วสุด · ข้าม Video VAE)</option>
+          <option value="h3-x2-stream-v1">H3 X2 Stream 1088p (1-Pass INT8 VAE + NVENC)</option>
+          <option value="redcraft_redmix_8-native-v1" selected>RedCraft 8-Step Native (มาตรฐานคุณภาพสูง)</option>
+          <option value="redcraft_redmix_8-7plus1-v1">RedCraft 7+1 1080p (7 step 544p + 1 step 1080p)</option>
+        </select></div>
+        <div class="field"><label>Aspect &amp; Duration</label><div style="display:flex;gap:6px;">
+          <select id="f_h3_ar" class="select"><option value="9:16" selected>9:16</option><option value="16:9">16:9</option><option value="1:1">1:1</option></select>
+          <select id="f_h3_sec" class="select"><option value="4">4s</option><option value="5" selected>5s</option><option value="8">8s</option><option value="10">10s</option></select>
+        </div></div>
+      </div>
+      <div class="field"><label>First Frame Image (Required)</label>
+        <div class="picker-box">
+          <select id="f_pick_img" class="select">${outputOptionsHtml("image", STATE.studioPreselect.image)}</select>
+          <input id="f_file_img" type="file" accept="image/*" class="input" />
+        </div>
+      </div>
+      <div class="field"><label><input id="f_h3_silent" type="checkbox" /> <b>Silent Fast (ai_audio=False)</b> — ตัด Audio VAE 605MB + ข้าม decode เสียง (เร็วขึ้น ประหยัด VRAM สำหรับคลิปที่จะไปพากย์ทับ)</label></div>`;
   } else if (e === "tela") {
     box.innerHTML = `
       <div class="field"><label>Video Prompt</label><textarea id="f_prompt" class="textarea" required>Cinematic medium close-up of &lt;Subject 1&gt; smiling calmly in a Parisian cafe, morning sunlight, natural camera movement</textarea></div>
@@ -1458,6 +1593,46 @@ function renderStudioForm() {
         <select id="f_rfps" class="select"><option value="30">30 fps (Smooth)</option><option value="48">48 fps (2x Cinema)</option><option value="60">60 fps (Ultra Smooth)</option></select>
       </div>`;
   }
+}
+
+async function sha256HexFromB64(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  if (window.crypto && crypto.subtle) {
+    const buf = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, "0")).join("");
+  }
+  // Pure-JS SHA-256 fallback for plain HTTP (non-TLS Vast.ai direct IP)
+  const K = [1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298];
+  const H = [1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225];
+  const l = bytes.length, bitLen = l * 8, padLen = ((l + 9 + 63) & ~63);
+  const m = new Uint8Array(padLen); m.set(bytes); m[l] = 0x80;
+  const dv = new DataView(m.buffer);
+  dv.setUint32(padLen - 8, Math.floor(bitLen / 4294967296), false);
+  dv.setUint32(padLen - 4, bitLen >>> 0, false);
+  const w = new Uint32Array(64);
+  for (let i = 0; i < padLen; i += 64) {
+    for (let j = 0; j < 16; j++) w[j] = dv.getUint32(i + j * 4, false);
+    for (let j = 16; j < 64; j++) {
+      const s0 = ((w[j-15]>>>7)|(w[j-15]<<25)) ^ ((w[j-15]>>>18)|(w[j-15]<<14)) ^ (w[j-15]>>>3);
+      const s1 = ((w[j-2]>>>17)|(w[j-2]<<15)) ^ ((w[j-2]>>>19)|(w[j-2]<<13)) ^ (w[j-2]>>>10);
+      w[j] = (w[j-16] + s0 + w[j-7] + s1) >>> 0;
+    }
+    let [a,b,c,d,e,f,g,h] = H;
+    for (let j = 0; j < 64; j++) {
+      const S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K[j] + w[j]) >>> 0;
+      const S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+    }
+    H[0]=(H[0]+a)>>>0; H[1]=(H[1]+b)>>>0; H[2]=(H[2]+c)>>>0; H[3]=(H[3]+d)>>>0;
+    H[4]=(H[4]+e)>>>0; H[5]=(H[5]+f)>>>0; H[6]=(H[6]+g)>>>0; H[7]=(H[7]+h)>>>0;
+  }
+  return H.map(x => x.toString(16).padStart(8, "0")).join("");
 }
 
 function fileToB64(file) {
@@ -1597,21 +1772,72 @@ async function runStudioJob(ev) {
     } else if (e === "image") {
       const refB64 = await resolveInputB64("f_pick_img", "f_file_img");
       const mode = document.getElementById("f_img_mode").value;
+      const eng = document.getElementById("f_img_eng").value;
       const payload = {
         mode: refB64 ? "edit" : mode,
+        engine: eng,
         prompt: document.getElementById("f_prompt").value,
         aspect_ratio: document.getElementById("f_ar").value,
         resolution: document.getElementById("f_res").value,
+        steps: parseInt(document.getElementById("f_img_steps").value || "8", 10),
         images_b64: refB64 ? [refB64] : []
       };
       const sub = await (await apiFetch("/v1/jobs/image", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })).json();
       const done = await pollUntil(`/v1/jobs/image/${sub.job_id}`, st => st === "done");
       const resObj = done.result || {};
-      const b64 = resObj.image_b64 || (resObj.images_b64 && resObj.images_b64[0]) || "";
+      const b64 = resObj.image_png_b64 || resObj.image_b64 || (resObj.images_b64 && resObj.images_b64[0]) || "";
       if (!b64) throw new Error("No image returned");
-      const saved = await saveOutputB64(`studio_qwen_${ts}.png`, b64);
+      const saved = await saveOutputB64(`studio_${eng}_${ts}.png`, b64);
       await fetchStatus(false);
       renderStudioSavedResult(saved, "image");
+    } else if (e === "img_upscale") {
+      const imgB64 = await resolveInputB64("f_pick_img", "f_file_img");
+      if (!imgB64) throw new Error("Please select or upload a Source Image");
+      const eng = document.getElementById("f_up_eng").value;
+      const payload = {
+        image_b64: imgB64,
+        engine: eng,
+        upscale: parseInt(document.getElementById("f_up_scale").value || "2", 10),
+        color_alignment: document.getElementById("f_up_color").value
+      };
+      const resObj = await (await apiFetch("/v1/jobs/image/upscale", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })).json();
+      const b64 = resObj.image_png_b64 || "";
+      if (!b64) throw new Error("No upscaled image returned");
+      const saved = await saveOutputB64(`studio_${eng}_${payload.upscale}x_${ts}.png`, b64);
+      await fetchStatus(false);
+      renderStudioSavedResult(saved, "image");
+    } else if (e === "h3") {
+      const imgB64 = await resolveInputB64("f_pick_img", "f_file_img");
+      if (!imgB64) throw new Error("MiniMax H3 Video requires a First Frame Image");
+      const jid = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+      const digest = await sha256HexFromB64(imgB64);
+      const fname = `assets/${digest}.png`;
+      const silentFast = !!(document.getElementById("f_h3_silent") && document.getElementById("f_h3_silent").checked);
+      const recipe = document.getElementById("f_h3_recipe").value;
+      const payload = {
+        id: jid,
+        session: "dashboard_studio",
+        shot: `studio_${ts}`,
+        take: 1,
+        version: 1,
+        recipe,
+        seed: Math.floor(Math.random() * 2147483647),
+        raw: {
+          prompt: document.getElementById("f_prompt").value,
+          aspect_ratio: document.getElementById("f_h3_ar").value,
+          seconds: parseInt(document.getElementById("f_h3_sec").value || "5", 10),
+          first_frame: fname,
+          references: [],
+          ai_audio: !silentFast
+        },
+        files: { [fname]: imgB64 }
+      };
+      await apiFetch("/v1/h3/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      await pollUntil(`/v1/h3/jobs/${jid}`, st => st === "done", 1800000);
+      const vidRes = await apiFetch(`/v1/h3/jobs/${jid}/movie`);
+      const saved = await saveOutputB64(`studio_h3_${ts}.mp4`, arrayBufferToB64(await vidRes.arrayBuffer()));
+      await fetchStatus(false);
+      renderStudioSavedResult(saved, "video");
     } else if (e === "tela") {
       const refB64 = await resolveInputB64("f_pick_img", "f_file_img");
       const isLoop = !!(document.getElementById("f_tela_loop") && document.getElementById("f_tela_loop").checked);

@@ -75,6 +75,21 @@ class TestSilentFastAnd9AStudioRecipes(unittest.TestCase):
         self.assertEqual(wf_up["3"]["class_type"], "VOSR2Upscale")
         self.assertEqual(wf_up["3"]["inputs"]["tile_size"], 512)
 
+        wf_sr = colab_image_extras.build_fast_sr_upscale_graph("frame.png")
+        self.assertEqual(wf_sr["2"]["class_type"], "UpscaleModelLoader")
+        self.assertEqual(wf_sr["3"]["class_type"], "ImageUpscaleWithModel")
+
+        import colab_dashboard_ui
+        html = colab_dashboard_ui.DASHBOARD_HTML
+        for token in (
+            "topVramSlot", "lbCompareSel", "setAbSplit", "studioDescBox",
+            "f_img_eng", "minimax_h3", "sakura_gguf",
+            "img_upscale", "f_up_eng", "vosr2", "fast_sr",
+            "f_h3_recipe", "pi-h3-dwd-v1", "h3-x2-stream-v1", "f_h3_silent",
+            "loadRedactedLogs", "/v1/dashboard/logs", "image_png_b64",
+        ):
+            self.assertIn(token, html, f"Dashboard HTML missing {token}")
+
     def test_spark_sm_detection_shared_yaml_and_log_redaction(self):
         import tempfile
         from pathlib import Path

@@ -9,6 +9,8 @@ SEVEN_PLUS_ONE_RECIPE = "redcraft_redmix_8-7plus1-v1"
 DRAFT_544_RECIPE = "redcraft_redmix_8-draft544-v1"
 FINISH_1088_RECIPE = "redcraft_redmix_8-finish1088-v1"
 T4_RECIPE = "redcraft_redmix_8-t4-preview-v1"
+PI_H3_DWD_RECIPE = "pi-h3-dwd-v1"
+H3_X2_STREAM_RECIPE = "h3-x2-stream-v1"
 T4_MAX_SECONDS = 5
 FPS = 24
 ASPECTS = {"16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1)}
@@ -20,7 +22,13 @@ CHECKPOINT = "redcraftMinimaxH3REDMIX_h3A2AREDMinimax.safetensors"
 ENCODER = "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors"
 T4_ENCODER = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
+VIDEO_VAE_INT8 = "minimax_h3_video_vae_int8_convrot.safetensors"
 AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
+X2_DETAIL_VAE = "MiniMax-H3-X2-Detail-v1.safetensors"
+X2_DETAIL_VAE_INT8_OUT = "MiniMax-H3-X2-Detail-v1-decoder-int8-convrot.safetensors"
+FUSED_TURBO_UNET = "minimax_h3_fused_refdelta_r1024_turbo8_mystic07_int8_convrot.safetensors"
+PI_H3_BASE_W6A8 = "minimax_h3_fl2va_pruned_w6a8.safetensors"
+PI_H3_2STEP_DWD_ADAPTER = "pi_h3_2step_dwd_adapter_int8_convrot.safetensors"
 LATENT_UPSCALER = "minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors"
 REFINER_2K_LORA = "minimax_h3_open_regenerate_2k_refiner_rank_16_bf16.safetensors"
 # (relative Comfy model path, upstream URL, SHA-256, bytes)
@@ -64,6 +72,38 @@ T4_WEIGHTS = [
     ("text_encoders/"+T4_ENCODER, CORE+"text_encoders/"+T4_ENCODER,
      "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6", 15687142551),
     *WEIGHTS[2:],
+]
+
+# pi-H3 2-Step DWD (9AStudio / Lakonik/pi-H3): W6A8 base + DWD adapter skips Video VAE decode.
+PI_H3_DWD_WEIGHTS = [
+    ("diffusion_models/"+PI_H3_BASE_W6A8,
+     "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/"+PI_H3_BASE_W6A8,
+     "ac746a2e41628ab25afd44d2b22a7fab8d7e66cd07a01bf89ed9d74b0d3f0c35", 15983746636),
+    ("loras/"+PI_H3_2STEP_DWD_ADAPTER,
+     "https://huggingface.co/Lakonik/pi-H3/resolve/main/"+PI_H3_2STEP_DWD_ADAPTER,
+     "ef98527409eee4eaec8183265f4ee22d265680524237fae7149dbc203e11e739", 2192176240),
+    ("text_encoders/"+T4_ENCODER, CORE+"text_encoders/"+T4_ENCODER,
+     "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6", 15687142551),
+    ("vae/"+VIDEO_VAE_INT8,
+     "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/"+VIDEO_VAE_INT8,
+     "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e", 2811065184),
+    WEIGHTS[3],
+]
+
+# H3 X2 Stream (9AStudio / sepiablue-ai/ComfyUI-H3-X2-Stream): 1-pass 2x INT8 VAE + async NVENC.
+H3_X2_STREAM_WEIGHTS = [
+    ("diffusion_models/"+FUSED_TURBO_UNET,
+     "https://huggingface.co/MATLOWAI/minimax-h3-fused-turbo-int8-convrot/resolve/main/diffusion_models/"+FUSED_TURBO_UNET,
+     "4262e4e9963c553fa00016bbe83961407a4fc0a888be95fd836c8d4f2304e48b", 20980178976),
+    ("text_encoders/"+T4_ENCODER, CORE+"text_encoders/"+T4_ENCODER,
+     "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6", 15687142551),
+    ("vae/"+VIDEO_VAE_INT8,
+     "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/"+VIDEO_VAE_INT8,
+     "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e", 2811065184),
+    ("vae/"+X2_DETAIL_VAE,
+     "https://huggingface.co/speach1sdef178/MiniMax-H3-X2-Detail-VAE/resolve/main/"+X2_DETAIL_VAE,
+     "2296840f4acedcaa976688e7d7b97f7bf570b136e400385d3f46224011897aac", 5246877148),
+    WEIGHTS[3],
 ]
 
 
@@ -153,11 +193,54 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         nodes[name] = {"class_type": kind, "inputs": inputs}
         return [name, 0]
 
-    model = add("checkpoint", "UNETLoader", unet_name=CHECKPOINT, weight_dtype="default")
+    if recipe == PI_H3_DWD_RECIPE:
+        unet_name = PI_H3_BASE_W6A8
+    elif recipe == H3_X2_STREAM_RECIPE:
+        unet_name = FUSED_TURBO_UNET
+    else:
+        unet_name = CHECKPOINT
+    model = add("checkpoint", "UNETLoader", unet_name=unet_name, weight_dtype="default")
     if recipe == FINISH_1088_RECIPE:
         model = add("refiner_lora", "LoraLoaderModelOnly", model=model, lora_name=REFINER_2K_LORA, strength_model=0.85)
+    elif recipe == PI_H3_DWD_RECIPE:
+        model = add("pi_adapter", "Load LakonLab Adapter", model=model, adapter_name=PI_H3_2STEP_DWD_ADAPTER)
     if recipe == T4_RECIPE:
         model = add("chunk_feed_forward", "MiniMaxChunkFeedForward", model=model, chunks=16, seq_threshold=4096)
+    elif recipe == H3_X2_STREAM_RECIPE:
+        model = add("ffn_chunk", "H3X2ChunkFeedForward", model=model, chunks=0, seq_threshold=2048)
+        model = add(
+            "sparse_attn",
+            "BlockSparseAttention",
+            model=model,
+            selection="sla",
+            **{
+                "selection.keep_percent": 5.0,
+                "start_percent": 0.0,
+                "end_percent": 1.0,
+                "dense_blocks": "",
+                "min_tokens": 8192,
+                "extra_tokens": 256,
+                "sink_conditioning": "exact_kv_and_rows",
+                "verbose": False,
+            },
+        )
+    elif recipe == PI_H3_DWD_RECIPE:
+        model = add(
+            "sparse_attn",
+            "BlockSparseAttention",
+            model=model,
+            selection="sol-attn",
+            **{
+                "selection.tau": 1.0,
+                "start_percent": 0.0,
+                "end_percent": 1.0,
+                "dense_blocks": "0, 1",
+                "min_tokens": 12288,
+                "extra_tokens": 0,
+                "sink_conditioning": "exact_kv_and_rows",
+                "verbose": False,
+            },
+        )
     else:
         model = add("attention", "ModelAttentionBackend", model=model, attention="comfy kitchen attention")
     shifted = add("shift", "MiniMaxH3SigmaShift", model=model, shift_video=12.0, shift_audio=3.0)
@@ -172,10 +255,20 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         loop_rotate = bool(lc.get("rotate", loop_views == 1))
         shifted = add("loop_patch", "MiniMaxH3Loop", model=shifted,
                       pad_clips=loop_pad, views=loop_views, rotate=loop_rotate)
-    clip = add("encoder", "CLIPLoader", clip_name=T4_ENCODER if recipe == T4_RECIPE else ENCODER,
+    use_awq_clip = recipe in (T4_RECIPE, PI_H3_DWD_RECIPE, H3_X2_STREAM_RECIPE)
+    clip = add("encoder", "CLIPLoader", clip_name=T4_ENCODER if use_awq_clip else ENCODER,
                type="minimax", device="default")
-    vae = add("video_vae", "VAELoader", vae_name=VIDEO_VAE)
-    av = add("audio_vae", "VAELoader", vae_name=AUDIO_VAE)
+    vae_name = VIDEO_VAE_INT8 if recipe in (PI_H3_DWD_RECIPE, H3_X2_STREAM_RECIPE) else VIDEO_VAE
+    vae = add("video_vae", "VAELoader", vae_name=vae_name)
+    ai_audio = bool(raw.get("ai_audio", True))
+    needs_audio_vae = (
+        ai_audio
+        or bool(raw.get("audio_refs"))
+        or bool(raw.get("video_refs"))
+        or bool(loop_cfg and recipe != T4_RECIPE)
+        or bool(recipe == DRAFT_544_RECIPE and raw.get("prev_clip_index"))
+    )
+    av = add("audio_vae", "VAELoader", vae_name=AUDIO_VAE) if needs_audio_vae else None
     inputs = dict(clip=clip, prompt=raw["prompt"], width=w, height=h, length=frames, vae=vae)
     first = raw.get("first_frame")
     last = raw.get("last_frame")
@@ -184,7 +277,9 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
     if last:
         closing = add("closing", "LoadImage", image=Path(last).name)
     if raw.get("references") or raw.get("video_refs"):
-        inputs.update(audio_vae=av, ref_image_size="match")
+        inputs.update(ref_image_size="match")
+        if av is not None:
+            inputs["audio_vae"] = av
         for i,r in enumerate(raw.get("references") or []):
             inputs[f"ref_images.ref_image_{i}"] = add(f"picture{i+1}", "LoadImage", image=Path(r["image"]).name)
         for i, vp in enumerate((raw.get("video_refs") or [])[:2]):
@@ -232,7 +327,13 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
     guide = add("guider", "BasicGuider", model=shifted, conditioning=positive)
     noise = add("noise", "RandomNoise", noise_seed=seed)
     sampler = add("sampler", "KSamplerSelect", sampler_name="euler")
-    sigmas = add("schedule", "BasicScheduler", model=shifted, scheduler="simple", steps=8, denoise=1.0)
+    if recipe == PI_H3_DWD_RECIPE:
+        sigmas = add("schedule", "pi-Flow Scheduler", model=shifted, steps=2, max_raw_t=0.93, final_step_size_scale=0.6)
+    elif recipe == H3_X2_STREAM_RECIPE:
+        steps = max(3, min(8, int(raw.get("steps") or 4)))
+        sigmas = add("schedule", "BasicScheduler", model=shifted, scheduler="simple", steps=steps, denoise=1.0)
+    else:
+        sigmas = add("schedule", "BasicScheduler", model=shifted, scheduler="simple", steps=8, denoise=1.0)
     if recipe == FINISH_1088_RECIPE:
         lat_key = re.sub(r"[^a-zA-Z0-9_-]", "_", str(raw.get("latent_key") or job_id))[:48]
         clip_idx = int(raw.get("clip_index") or 1)
@@ -286,7 +387,7 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide_2x, sampler=sampler,
             sigmas=["split_sigmas", 1], latent_image=concat_av)
         images = add("frames", "VAEDecode", vae=vae, samples=["sample_2x", 1])
-        audio = add("sound", "VAEDecodeAudio", vae=av, samples=["sep_av", 1])
+        audio = add("sound", "VAEDecodeAudio", vae=av, samples=["sep_av", 1]) if ai_audio else None
     elif recipe == SEVEN_PLUS_ONE_RECIPE:
         split = add("split_sigmas", "SplitSigmas", sigmas=sigmas, step=7)
         add("sample", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler,
@@ -332,7 +433,7 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
         add("sample_2x", "SamplerCustomAdvanced", noise=noise, guider=guide_2x, sampler=sampler,
             sigmas=["split_sigmas", 1], latent_image=concat_av)
         images = add("frames", "VAEDecode", vae=vae, samples=["sample_2x", 1])
-        audio = add("sound", "VAEDecodeAudio", vae=av, samples=["sep_av", 1])
+        audio = add("sound", "VAEDecodeAudio", vae=av, samples=["sep_av", 1]) if ai_audio else None
     else:
         latent = add("sample", "SamplerCustomAdvanced", noise=noise, guider=guide, sampler=sampler, sigmas=sigmas,
                      latent_image=["condition",1])
@@ -341,19 +442,39 @@ def make_graph(raw, seed, job_id, recipe=RECIPE):
             clip_idx = int(raw.get("clip_index") or 1)
             add("save_latent", "MiniMaxH3MotionContextSaveLatent",
                 latent=["sample", 1], filename_prefix=f"kit_latents/{lat_key}/clip", clip_index=clip_idx)
-        if loop_cfg and recipe != T4_RECIPE:
+        if recipe == PI_H3_DWD_RECIPE:
+            images = add("frames", "DWD Decode", samples=latent)
+            audio = add("sound", "VAEDecodeAudio", vae=av, samples=latent) if ai_audio else None
+        elif recipe == H3_X2_STREAM_RECIPE:
+            x2_vae = add("prepare_x2_vae", "H3X2PrepareINT8VAE",
+                         source_vae=X2_DETAIL_VAE, output_name=X2_DETAIL_VAE_INT8_OUT)
+            audio = add("sound", "VAEDecodeAudio", vae=av, samples=latent) if ai_audio else None
+            stream_inputs = dict(
+                samples=latent, vae=x2_vae, filename_prefix="kit_"+job_id,
+                fps=float(FPS), nvenc_gpu=0, cq=18, fp16_accumulation=True,
+            )
+            if audio is not None:
+                stream_inputs["audio"] = audio
+            add("movie", "H3X2StreamSave", **stream_inputs)
+            return nodes
+        elif loop_cfg and recipe != T4_RECIPE:
             add("loop_decode", "MiniMaxH3LoopDecode", samples=latent, vae=vae, audio_vae=av, pad_clips=loop_pad)
             images = ["loop_decode", 0]
             audio = ["loop_decode", 1]
         else:
             images = add("frames", "VAEDecode", vae=vae, samples=latent)
-            audio = add("sound", "VAEDecodeAudio", vae=av, samples=latent)
+            audio = add("sound", "VAEDecodeAudio", vae=av, samples=latent) if ai_audio else None
         if recipe == DRAFT_544_RECIPE and raw.get("prev_clip_index"):
             add("trim_seam", "MiniMaxH3MotionContextTrim",
                 images=images, audio=audio, trim_frames=["motion_ctx", 1], fps=FPS, match_tail=True)
             images = ["trim_seam", 0]
             audio = ["trim_seam", 1]
-    add("movie", "VHS_VideoCombine", images=images, audio=audio, frame_rate=FPS, loop_count=0,
+    combine_inputs = dict(
+        images=images, frame_rate=FPS, loop_count=0,
         filename_prefix="kit_"+job_id, format="video/h264-mp4", pix_fmt="yuv420p", crf=9,
-        save_metadata=False, trim_to_audio=False, pingpong=False, save_output=True)
+        save_metadata=False, trim_to_audio=False, pingpong=False, save_output=True,
+    )
+    if audio is not None:
+        combine_inputs["audio"] = audio
+    add("movie", "VHS_VideoCombine", **combine_inputs)
     return nodes

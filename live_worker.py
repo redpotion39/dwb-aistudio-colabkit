@@ -19,6 +19,10 @@ from live_recipe import (
     DRAFT_544_RECIPE,
     FINISH_1088_RECIPE,
     FINISH_1088_WEIGHTS,
+    H3_X2_STREAM_RECIPE,
+    H3_X2_STREAM_WEIGHTS,
+    PI_H3_DWD_RECIPE,
+    PI_H3_DWD_WEIGHTS,
     RECIPE,
     SEVEN_PLUS_ONE_RECIPE,
     SEVEN_PLUS_ONE_WEIGHTS,
@@ -182,6 +186,13 @@ def install_comfy(recipe):
         if recipe in (DRAFT_544_RECIPE, FINISH_1088_RECIPE):
             checkout(COMFY/"custom_nodes/ComfyUI-H3-Motion-Context",
                      "https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context.git", "518c083d11d80fa5920222ad89889924ee4401c9", py_exec=py_exec)
+        if recipe == H3_X2_STREAM_RECIPE:
+            checkout(COMFY/"custom_nodes/ComfyUI-H3-X2-Stream",
+                     "https://github.com/sepiablue-ai/ComfyUI-H3-X2-Stream.git", "eb148a3d0f91a273668bbe027bfcbafb85f2c5e8", py_exec=py_exec)
+        if recipe == PI_H3_DWD_RECIPE:
+            pi_dir = COMFY / "custom_nodes/ComfyUI-piFlow"
+            if not (pi_dir / ".git").is_dir():
+                subprocess.run(["git", "clone", "--depth", "1", "https://github.com/Lakonik/ComfyUI-piFlow.git", str(pi_dir)], check=True)
         if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
             raise RuntimeError("ต้องมี ffmpeg และ ffprobe ใน runtime")
         return py_exec
@@ -262,6 +273,8 @@ def setup(report, recipe):
         DRAFT_544_RECIPE: WEIGHTS,
         SEVEN_PLUS_ONE_RECIPE: SEVEN_PLUS_ONE_WEIGHTS,
         FINISH_1088_RECIPE: FINISH_1088_WEIGHTS,
+        PI_H3_DWD_RECIPE: PI_H3_DWD_WEIGHTS,
+        H3_X2_STREAM_RECIPE: H3_X2_STREAM_WEIGHTS,
     }[recipe]
     with _MODEL_DOWNLOAD_LOCK:
         required = sum(size for name,_,_,size in weights if not (COMFY/"models"/name).is_file())
@@ -343,7 +356,8 @@ def run_graph(workflow, prefix):
             continue
         if record.get("status",{}).get("status_str") == "error":
             raise RuntimeError(f"ComfyUI render failed · ดูรายละเอียดใน {COMFY.parent / 'comfy.log'}")
-        clips = record.get("outputs",{}).get("movie",{}).get("gifs",[])
+        movie_out = record.get("outputs", {}).get("movie", {})
+        clips = movie_out.get("gifs") or movie_out.get("images") or []
         for clip in reversed(clips):
             dest = (COMFY/"output"/clip["subfolder"]/clip["filename"]).resolve()
             if (dest.is_relative_to((COMFY/"output").resolve()) and clip["type"] == "output"
